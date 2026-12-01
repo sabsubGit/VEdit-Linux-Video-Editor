@@ -100,13 +100,25 @@ class Project(QObject):
 
     def edit(self, label: str, mutate: Callable[[Timeline], object]) -> object:
         """Run an undoable edit and notify the UI."""
+        before = self._census()
         result = self.undo.apply(label, mutate)
+        # One line per edit in the log. Cheap, and it is the difference between
+        # "a clip vanished at some point" and knowing which edit took it.
+        log.info("edit %r at frame %d: clips %s -> %s", label, self._playhead,
+                 before, self._census())
         self.timeline_changed.emit()
         return result
+
+    def _census(self) -> str:
+        """How many clips each lane holds, for the log."""
+        return " ".join(
+            f"{track.name}={len(track.clips)}" for track in self.timeline.tracks if track.clips
+        ) or "none"
 
     def undo_edit(self) -> str | None:
         label = self.undo.undo()
         if label is not None:
+            log.info("undo %r: clips now %s", label, self._census())
             self._prune_selection()
             self.timeline_changed.emit()
         return label
@@ -167,6 +179,19 @@ class Project(QObject):
     def import_paths(self, paths: list) -> list[MediaInfo]:
         return self.pool.add_paths(paths)
 
+    def ensure_imported(self, path: str | Path) -> MediaInfo | None:
+        """The pool's entry for a file, importing it first if it is not there.
+
+        `import_paths` returns only what it newly added, so on its own it cannot
+        answer "give me this file" for one that was imported a minute ago.
+        """
+        path = Path(path).expanduser()
+        for info in self.pool.all_media():
+            if info.path == path:
+                return info
+        added = self.pool.add_paths([path])
+        return added[0] if added else None
+
     # -- format ----------------------------------------------------------------
 
     @property
@@ -226,6 +251,10 @@ class Project(QObject):
         a description of the new format when it changed.
         """
         if self._format_chosen or info.video is None or not self.can_change_rate:
+            return None
+        if info.still:
+            # A photograph says nothing about the video it is going into: it
+            # has no frame rate, and twelve megapixels is not a delivery size.
             return None
         width, height = info.video.display_size
         try:

@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from vedit import desktop, theme
-from vedit.core import crashlog, recovery
+from vedit.core import crashlog, recent, recovery
 from vedit.core.project import FormatError, Project, describe_format
 from vedit.core.projectfile import SUFFIX, ProjectFileError
 from vedit.keymap import LAYOUT_NAMES, keymap
@@ -35,8 +35,10 @@ from vedit.project_settings import ProjectSettingsDialog
 from vedit.pages.audio_page import AudioPage
 from vedit.pages.edit_page import EditPage
 from vedit.pages.media_page import MediaPage
+from vedit.toast import Toast
 from vedit.tools import Tool
 from vedit.pages.render_page import RenderPage
+from vedit.pages.start_page import StartPage
 from vedit.player.engine import PlaybackEngine
 from vedit.timeline import ops
 
@@ -44,6 +46,9 @@ PAGES = ("Media", "Edit", "Audio", "Render")
 # Pages that own a viewer. Switching to one of these hands it the shared engine's
 # picture; every other page leaves playback alone.
 VIEWER_PAGES = (1, 2)
+# The start page sits in the same stack, after the tabbed pages and without a
+# tab: it is where you arrive, not somewhere you work.
+START_PAGE = len(PAGES)
 
 # Pause between dismissing the unsaved-changes dialog and destroying the window.
 # See closeEvent: this is not our bug to fix, but it is cheap to stop provoking.
@@ -101,6 +106,14 @@ class PageBar(QWidget):
         button = self.group.button(index)
         if button is not None:
             button.setChecked(True)
+            return
+        # A page with no tab of its own — the start page. An exclusive group
+        # refuses to have nothing checked, so it is loosened for the moment it
+        # takes to clear it.
+        self.group.setExclusive(False)
+        for other in self.group.buttons():
+            other.setChecked(False)
+        self.group.setExclusive(True)
 
 
 class MainWindow(QMainWindow):
@@ -135,8 +148,16 @@ class MainWindow(QMainWindow):
             lambda media_id, why: self.statusBar().showMessage(f"Ingest failed: {why}", 8000)
         )
 
+        self.start_page = StartPage()
+        self.start_page.new_requested.connect(self._start_new)
+        self.start_page.open_requested.connect(self.open_project)
+        self.start_page.project_chosen.connect(self.open_recent)
+
         self.stack = QStackedWidget()
-        for page in (self.media_page, self.edit_page, self.audio_page, self.render_page):
+        for page in (
+            self.media_page, self.edit_page, self.audio_page, self.render_page,
+            self.start_page,
+        ):
             self.stack.addWidget(page)
 
         self.page_bar = PageBar(self.show_page)
@@ -151,6 +172,7 @@ class MainWindow(QMainWindow):
 
         self._build_menus()
         self.statusBar().showMessage("Ready")
+        self.toast = Toast(self)
 
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setInterval(AUTOSAVE_MS)
@@ -184,7 +206,7 @@ class MainWindow(QMainWindow):
         you would be looking at it in the first place.
         """
         for clip in self.project.selected_clips():
-            if clip.kind == "video" and not clip.is_title:
+            if clip.kind == "video" and not clip.is_overlay:
                 return clip
         return self.project.timeline.video_clip_at(self.project.playhead)
 
@@ -232,9 +254,16 @@ class MainWindow(QMainWindow):
         for text, shortcut, slot in (
             ("&New Project", QKeySequence.New, self.new_project),
             ("&Open Project…", QKeySequence.Open, self.open_project),
+            (None, None, None),
             ("&Save Project", QKeySequence.Save, self.save_project),
             ("Save Project &As…", QKeySequence.SaveAs, self.save_project_as),
         ):
+            if text is None:
+                # Between Open and Save, where every program keeps it. Filled
+                # as it drops down, so it is never a stale copy of the list.
+                self.recent_menu = file_menu.addMenu("Open &Recent")
+                self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
+                continue
             action = QAction(text, self)
             action.setShortcut(shortcut)
             action.triggered.connect(slot)
@@ -318,6 +347,10 @@ class MainWindow(QMainWindow):
         self.dissolve_menu.aboutToShow.connect(self._fill_dissolve_menu)
 
         view_menu = self.menuBar().addMenu("&View")
+        start_action = QAction("&Start Page", self)
+        start_action.triggered.connect(self.show_start)
+        view_menu.addAction(start_action)
+        view_menu.addSeparator()
         for index, name in enumerate(PAGES):
             action = QAction(f"&{name}", self)
             # Shift+1/2/3 rather than plain digits, which the timeline will want.
@@ -381,6 +414,52 @@ class MainWindow(QMainWindow):
             else "Preview shows every frame",
             5000,
         )
+
+    def show_start(self) -> None:
+        """The start page: new, open, and the projects worked on lately."""
+        self.start_page.refresh()
+        self.show_page(START_PAGE)
+
+    def _leave_start(self, page: int) -> None:
+        """Move on from the start page once it has done its job. Anywhere else,
+        the page you were on is the one you meant to stay on."""
+        if self.stack.currentIndex() == START_PAGE:
+            self.show_page(page)
+
+    def _start_new(self) -> None:
+        self.new_project()
+        self._leave_start(0)
+
+    def _fill_recent_menu(self) -> None:
+        self.recent_menu.clear()
+        found = recent.projects()
+        if not found:
+            self.recent_menu.addAction("No recent projects").setEnabled(False)
+            return
+        for project in found:
+            action = self.recent_menu.addAction(f"{project.name}    {project.folder}")
+            action.setEnabled(project.exists)
+            action.triggered.connect(
+                lambda _=False, path=str(project.path): self.open_recent(path)
+            )
+        self.recent_menu.addSeparator()
+        self.recent_menu.addAction("Clear This List", recent.clear)
+
+    def open_recent(self, path: str) -> None:
+        if not Path(path).is_file():
+            # Left in the list, greyed: it may be on a drive that is not
+            # plugged in today, and silently dropping it would lose the only
+            # note of where it was.
+            QMessageBox.warning(
+                self,
+                "Project not found",
+                f"{path}\n\nIt may have been moved, or be on a drive that is not "
+                "connected. Right-click it on the start page to remove it from the list.",
+            )
+            return
+        if not self._confirm_discard():
+            return
+        self.open_path(path)
 
     def show_page(self, index: int) -> None:
         page = self.stack.widget(index)
@@ -511,6 +590,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot open project", str(exc))
             return False
         self._after_load(result)
+        recent.add(path)
+        # Straight to the timeline: a project being reopened is being edited.
+        self._leave_start(1)
         self.statusBar().showMessage(f"Opened {Path(path).name}", 4000)
         return True
 
@@ -599,6 +681,7 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(self, "Cannot recover", str(exc))
                     continue
                 self._after_load(result)
+                self._leave_start(1)
                 self.statusBar().showMessage(
                     f"Recovered {autosave.name} — save it to keep it", 8000
                 )
@@ -632,10 +715,15 @@ class MainWindow(QMainWindow):
         try:
             written = self.project.save_to(path)
         except OSError as exc:
+            self.toast.announce("Not saved", warning=True)
             QMessageBox.warning(self, "Cannot save", str(exc))
             return False
+        recent.add(written)
         self._update_title()
-        self.statusBar().showMessage(f"Saved {written.name}", 4000)
+        self.statusBar().showMessage(f"Saved {written.name} to {written.parent}", 6000)
+        # Said where it will be seen: a save is the one command whose only
+        # result is reassurance, and the status bar is easy to miss.
+        self.toast.announce(f"✓  Saved  {written.stem}")
         return True
 
     def _finish_close(self) -> None:
@@ -649,8 +737,14 @@ class MainWindow(QMainWindow):
     def _teardown(self) -> None:
         """Stop every child process so no ffmpeg outlives the window."""
         self.engine.stop()
+        self.media_page.shutdown()
         self.render_page.shutdown()
         self.project.shutdown()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "toast"):
+            self.toast.reposition()
 
     def closeEvent(self, event) -> None:
         # Second pass: the dialog has had an event-loop turn to disappear.
@@ -718,6 +812,7 @@ def main() -> int:
         # on the next plain launch.
         QTimer.singleShot(0, lambda: window.open_path(project_files[0]))
     else:
+        window.show_start()
         QTimer.singleShot(0, window.offer_recovery)
     return app.exec()
 

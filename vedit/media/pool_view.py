@@ -108,7 +108,9 @@ class MediaTable(QTableView):
         painter.drawText(
             rect,
             Qt.AlignCenter,
-            "Drop video or audio files here\nor use Import Files / Import Folder",
+            "Nothing in the project yet\n\n"
+            "Drop files here, use Import Files, or add a folder on the left\n"
+            "and drag clips from it onto the timeline",
         )
         painter.end()
 
@@ -154,8 +156,6 @@ class MediaPoolPanel(QWidget):
 
         import_files = QPushButton("Import Files…")
         import_files.clicked.connect(self.choose_files)
-        import_folder = QPushButton("Import Folder…")
-        import_folder.clicked.connect(self.choose_folder)
 
         self.count_label = QLabel("")
         self.count_label.setObjectName("PlaceholderLabel")
@@ -163,7 +163,6 @@ class MediaPoolPanel(QWidget):
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
         bar.addWidget(import_files)
-        bar.addWidget(import_folder)
         bar.addStretch(1)
         bar.addWidget(self.count_label)
 
@@ -197,15 +196,10 @@ class MediaPoolPanel(QWidget):
             # so a narrow filter would hide files that actually work.
             "Media files (*.mp4 *.mov *.mkv *.webm *.avi *.mxf *.m4v *.mpg *.mpeg "
             "*.ts *.m2ts *.mts *.wmv *.flv *.wav *.aiff *.mp3 *.m4a *.aac *.flac "
-            "*.opus *.ogg *.ac3);;All files (*)",
+            "*.opus *.ogg *.ac3 *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All files (*)",
         )
         if paths:
             self.files_dropped.emit(paths)
-
-    def choose_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Import folder")
-        if folder:
-            self.files_dropped.emit([folder])
 
     def _context_menu(self, point) -> None:
         if not self.table.selected_ids():

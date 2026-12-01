@@ -21,8 +21,10 @@ from typing import Iterable, Literal, Sequence
 from vedit.core.timebase import TimeBase
 from vedit.media.probe import MediaInfo
 from vedit.timeline.framing import ROTATIONS, Framing, Region
+from vedit.timeline.placement import Placement
 from vedit.timeline.titles import Title
 from vedit.timeline.model import (
+    FADE_SHAPES,
     MAX_GAIN_DB,
     MAX_SPEED,
     MIN_GAIN_DB,
@@ -46,6 +48,10 @@ TITLE_ROOM = 216_000
 # -- building clips from media ------------------------------------------------
 
 
+# How long a picture is held when it is first put on the timeline.
+DEFAULT_STILL_SECONDS = 5.0
+
+
 def make_clips(info: MediaInfo, timebase: TimeBase, *, link: bool = True) -> list[Clip]:
     """Build the clip(s) for one source file.
 
@@ -56,6 +62,12 @@ def make_clips(info: MediaInfo, timebase: TimeBase, *, link: bool = True) -> lis
     length = timebase.source_frames(info.duration)
     if length < 1:
         raise TimelineError(f"{info.name} is shorter than one frame at the project rate")
+    # A still arrives a few seconds long, with the rest of its (nominal) source
+    # behind it: drag its end out to hold it longer, exactly as you would
+    # uncover more of a video clip.
+    shown = length
+    if getattr(info, "still", False):
+        shown = max(1, min(length, int(round(DEFAULT_STILL_SECONDS * float(timebase.fps)))))
 
     link_id = new_id("l") if (link and info.has_video and info.has_audio) else None
     clips: list[Clip] = []
@@ -64,12 +76,13 @@ def make_clips(info: MediaInfo, timebase: TimeBase, *, link: bool = True) -> lis
             Clip(
                 media_id=info.media_id,
                 src_in=0,
-                src_out=length,
+                src_out=shown,
                 tl_start=0,
                 src_length=length,
                 kind="video",
                 link_id=link_id,
                 name=info.name,
+                still=bool(getattr(info, "still", False)),
             )
         )
     if info.has_audio:
@@ -113,25 +126,122 @@ def append_media(timeline: Timeline, info: MediaInfo) -> list[Clip]:
     return clips
 
 
-def place_media(timeline: Timeline, info: MediaInfo, frame: int, *, track: Track | None = None) -> list[Clip]:
-    """Place media at an explicit frame, refusing an overlap."""
+def _make_room(
+    timeline: Timeline,
+    placements: Sequence[tuple[Track, int, int]],
+    moving: set[str],
+) -> int:
+    """Push later clips right so that what is being put down fits.
+
+    `placements` are the spans about to be occupied, one per lane. If any of
+    them runs into a clip that starts inside it, everything from the drop point
+    onwards — on every unlocked lane — moves right by just enough to clear it.
+    Every lane, not only the one that was in the way: a shot and its sound sit
+    on different lanes and have to stay opposite each other.
+
+    A clip that is already *under* the drop point is different. Making room
+    there would mean cutting it in two, which nobody asked for, so that is
+    still refused.
+
+    Returns how far things were pushed, zero if it fitted as it was.
+    """
+    pivot = min(start for _, start, _ in placements)
+    needed = 0
+    for track, start, end in placements:
+        for existing in track.clips:
+            if existing.clip_id in moving or not existing.overlaps(start, end):
+                continue
+            if existing.tl_start < start:
+                raise TimelineError(
+                    f"{existing.name or 'a clip'} is in the way there — "
+                    "drop it in a gap or on a cut, and later clips will move up to make room"
+                )
+            needed = max(needed, end - existing.tl_start)
+    if needed <= 0:
+        return 0
+
+    for track in timeline.tracks:
+        if track.locked:
+            continue
+        for clip in track.clips:
+            if clip.clip_id not in moving and clip.tl_start >= pivot:
+                clip.tl_start += needed
+    return needed
+
+
+def place_media(
+    timeline: Timeline,
+    info: MediaInfo,
+    frame: int,
+    *,
+    track: Track | None = None,
+    pushed: list[int] | None = None,
+) -> list[Clip]:
+    """Place media at an explicit frame, pushing later clips along if it does
+    not fit. How far they were pushed is appended to `pushed`, if given."""
     if frame < 0:
         raise TimelineError("cannot place media before the start of the timeline")
 
     clips = make_clips(info, timeline.timebase)
-    if track is not None:
-        # An explicit drop target only decides the lane for its own kind; the
-        # linked partner still goes to its default lane.
-        targets = {track.kind: track}
-    else:
-        targets = {}
-    for clip in clips:
-        targets.setdefault(clip.kind, _default_track(timeline, clip.kind))
-
     for clip in clips:
         clip.tl_start = frame
+
+    targets: dict[str, Track] = {}
+    if track is not None:
+        targets[track.kind] = track
+    for clip in clips:
+        if clip.kind in targets:
+            continue
+        if track is None:
+            targets[clip.kind] = _default_track(timeline, clip.kind)
+        else:
+            # The other half of a pair dropped on a chosen lane. It used to go
+            # to the first lane of its kind regardless, so a shot dropped on V2
+            # above an existing one sent its sound to A1 — straight into the
+            # sound already there — and the whole drop was refused.
+            targets[clip.kind] = _partner_track(timeline, track, clip)
+
+    for lane in targets.values():
+        if lane.locked:
+            raise TimelineError(f"track {lane.name} is locked")
+    moved = _make_room(
+        timeline,
+        [(targets[clip.kind], clip.tl_start, clip.tl_end) for clip in clips],
+        set(),
+    )
+    if pushed is not None:
+        pushed.append(moved)
+    for clip in clips:
         targets[clip.kind].insert(clip)
     return clips
+
+
+def _partner_track(timeline: Timeline, chosen: Track, clip: Clip) -> Track:
+    """The lane for the linked half of media dropped on `chosen`.
+
+    The lane in the same position among its own kind first — V2's sound belongs
+    on A2, which is where anyone would look for it — then any lane with room,
+    and a new lane if there is none. A drop that fits where it was aimed is
+    never refused because of where its other half would have to go.
+    """
+    own = timeline.video_tracks if chosen.kind == "video" else timeline.audio_tracks
+    others = timeline.video_tracks if clip.kind == "video" else timeline.audio_tracks
+    position = next((i for i, lane in enumerate(own) if lane is chosen), 0)
+
+    def clear_or_clearable(lane: Track) -> bool:
+        """Free at that span, or occupied only by clips that start inside it —
+        which `_make_room` will push along with everything else."""
+        return not lane.locked and all(
+            existing.tl_start >= clip.tl_start
+            for existing in lane.clips
+            if existing.overlaps(clip.tl_start, clip.tl_end)
+        )
+
+    ordered = ([others[position]] if position < len(others) else []) + list(others)
+    for lane in ordered:
+        if clear_or_clearable(lane):
+            return lane
+    return timeline.add_track(clip.kind)
 
 
 # -- selection helpers --------------------------------------------------------
@@ -156,8 +266,18 @@ def _assert_unlocked(timeline: Timeline, clips: Iterable[Clip]) -> None:
 # -- razor --------------------------------------------------------------------
 
 
-def razor(timeline: Timeline, frame: int, tracks: Sequence[Track] | None = None) -> list[Clip]:
+def razor(
+    timeline: Timeline,
+    frame: int,
+    tracks: Sequence[Track] | None = None,
+    *,
+    only: Iterable[Clip] | None = None,
+) -> list[Clip]:
     """Split every clip crossing `frame`, returning the new right-hand pieces.
+
+    Given `only`, the cut is confined to those clips and whatever they are
+    linked to: a shot and its sound are cut together, and everything else under
+    the playhead is left whole.
 
     Cutting across all tracks at once is what keeps a linked pair in step: both
     halves of the pair get the same cut without any special-casing. Cutting
@@ -171,12 +291,18 @@ def razor(timeline: Timeline, frame: int, tracks: Sequence[Track] | None = None)
     targets = list(tracks) if tracks is not None else timeline.editable_tracks()
     created: list[Clip] = []
     rebound: dict[str, str] = {}
+    chosen = (
+        None if only is None
+        else {clip.clip_id for clip in expand_links(timeline, only)}
+    )
 
     for track in targets:
         if track.locked:
             continue
         for clip in list(track.clips):
             if not clip.crosses(frame):
+                continue
+            if chosen is not None and clip.clip_id not in chosen:
                 continue
             # With a speed change the timeline offset and the source offset are
             # different distances; splitting on the raw offset would move the cut.
@@ -209,8 +335,10 @@ def razor(timeline: Timeline, frame: int, tracks: Sequence[Track] | None = None)
 
             # Everything else about the clip except its window carries across,
             # so a cut is only ever a cut. Fades are the deliberate exception —
-            # they belong to the clip's own edges, and a right-hand half that
-            # restarted its fade in would be a fade in the middle of a shot.
+            # they belong to the clip's own edges, so each goes with its edge:
+            # the fade in stays on the left half and the fade out moves to the
+            # right one. Copying either to both would put a fade at the cut, in
+            # the middle of a shot.
             right = Clip(
                 media_id=clip.media_id,
                 src_in=right_window[0],
@@ -233,7 +361,11 @@ def razor(timeline: Timeline, frame: int, tracks: Sequence[Track] | None = None)
                 # right-hand half's head is the cut, which is not a transition.
                 rotation=clip.rotation,
                 flipped=clip.flipped,
+                fade_out=clip.fade_out,
+                fade_out_shape=clip.fade_out_shape,
             )
+            clip.fade_out = 0
+            clip.fade_out_shape = 0
             if left_end is not None:
                 clip.framing_end = at_cut
             clip.zoom = left_zoom
@@ -241,6 +373,9 @@ def razor(timeline: Timeline, frame: int, tracks: Sequence[Track] | None = None)
                 clip.src_in = boundary
             else:
                 clip.src_out = boundary
+            # Each half may now be shorter than the fade it was handed.
+            clip.clamp_fades()
+            right.clamp_fades()
             track.clips.append(right)
             created.append(right)
         track.sort()
@@ -352,15 +487,17 @@ def move_clips(
     delta: int,
     *,
     target_track: Track | None = None,
-) -> None:
+) -> int:
     """Shift clips along their tracks by `delta` frames.
 
-    Raises rather than clamping: a drop onto occupied space should be refused so
-    the clip snaps back, not silently land somewhere the user did not point at.
+    Dropped where they do not fit — into a gap that is too small, or on a cut —
+    the clips after that point are pushed right to make room; see `_make_room`.
+    Returns how far they were pushed. Dropped on top of a clip that is already
+    under that point, the move is refused and the clip snaps back.
     """
     group = expand_links(timeline, clips)
     if not group:
-        return
+        return 0
     _assert_unlocked(timeline, group)
 
     earliest = min(clip.tl_start for clip in group)
@@ -381,16 +518,13 @@ def move_clips(
             raise TimelineError(f"track {destination.name} is locked")
 
         start = clip.tl_start + delta
-        end = start + clip.duration
-        for existing in destination.clips:
-            if existing.clip_id in moving_ids:
-                continue
-            if existing.overlaps(start, end):
-                raise TimelineError(
-                    f"cannot move {clip.name or 'clip'} there: "
-                    f"{existing.name or existing.clip_id} is in the way"
-                )
         moves.append((clip, source_track, destination, start))
+
+    pushed = _make_room(
+        timeline,
+        [(destination, start, start + clip.duration) for clip, _, destination, start in moves],
+        moving_ids,
+    )
 
     for clip, source_track, destination, start in moves:
         if source_track is not destination:
@@ -405,6 +539,10 @@ def move_clips(
         if destination.clip_by_id(clip.clip_id) is None:
             destination.clips.append(clip)
             destination.sort()
+    if pushed:
+        for track in timeline.tracks:
+            track.sort()
+    return pushed
 
 
 def move_clips_to(timeline: Timeline, clips: Iterable[Clip], frame: int, **kwargs) -> None:
@@ -562,21 +700,50 @@ def link(timeline: Timeline, clips: Sequence[Clip]) -> str | None:
 # -- gaps ---------------------------------------------------------------------
 
 
-def close_gap(timeline: Timeline, track: Track, frame: int) -> bool:
-    """Pull everything after the gap at `frame` back to close it.
-
-    Ripples all tracks, for the same sync reason as `ripple_delete`.
-    """
+def gap_at(track: Track, frame: int) -> tuple[int, int] | None:
+    """The empty span on a lane that `frame` falls in, if it falls in one."""
     for start, end in track.gaps():
         if start <= frame < end:
-            length = end - start
-            for other in timeline.tracks:
-                for clip in other.clips:
-                    if clip.tl_start >= end:
-                        clip.tl_start -= length
-                other.sort()
-            return True
-    return False
+            return start, end
+    return None
+
+
+def close_gap(timeline: Timeline, track: Track, frame: int) -> int:
+    """Pull everything after the gap at `frame` back to close it.
+
+    Every unlocked lane moves, for the same sync reason as `ripple_delete` — and
+    so the pull stops at whichever lane runs out of room first. A hole on V1
+    with a title sitting over part of it on V2 closes only as far as that
+    title allows; pulling further would put a later clip on top of it.
+
+    Returns how many frames were closed, zero if there was no gap there or no
+    room to close it into.
+    """
+    found = gap_at(track, frame)
+    if found is None:
+        return 0
+    start, end = found
+    amount = end - start
+
+    for lane in timeline.tracks:
+        if lane.locked:
+            continue
+        moving = [clip for clip in lane.clips if clip.tl_start >= end]
+        if not moving:
+            continue
+        staying_end = max((clip.tl_end for clip in lane.clips if clip.tl_start < end), default=0)
+        amount = min(amount, min(clip.tl_start for clip in moving) - staying_end)
+    if amount <= 0:
+        return 0
+
+    for lane in timeline.tracks:
+        if lane.locked:
+            continue
+        for clip in lane.clips:
+            if clip.tl_start >= end:
+                clip.tl_start -= amount
+        lane.sort()
+    return amount
 
 
 # -- speed --------------------------------------------------------------------
@@ -741,7 +908,9 @@ def set_clip_fade(timeline: Timeline, clip: Clip, edge: Edge, frames: int) -> in
     Clamps rather than raising, by the dragging convention: the fade handle stops
     against the other fade instead of throwing when they meet.
     """
-    if clip.kind != "audio":
+    # Sound fades to silence and picture to black. A title does neither: it is
+    # drawn over whatever is beneath it and has no frame of its own to darken.
+    if clip.is_title:
         return 0
     _assert_unlocked(timeline, [clip])
 
@@ -754,8 +923,39 @@ def set_clip_fade(timeline: Timeline, clip: Clip, edge: Edge, frames: int) -> in
     return frames
 
 
+def set_placement(timeline: Timeline, clips: Sequence[Clip], place: Placement) -> list[Clip]:
+    """Resize or move overlaid images. Anything that is not one is left alone."""
+    targets = [clip for clip in clips if clip.still]
+    if not targets:
+        return []
+    _assert_unlocked(timeline, targets)
+    for clip in targets:
+        clip.place = place
+    return targets
+
+
+def set_clip_fade_shape(timeline: Timeline, clip: Clip, edge: Edge, shape: int) -> int:
+    """Bend one fade's line. Returns the shape actually set.
+
+    Clamped to the shapes there are, by the dragging convention: pulling the
+    handle past the strongest bend leaves it on the strongest bend.
+    """
+    if clip.is_overlay:
+        # An image fades in a straight line. Its fade is done on transparency,
+        # which the export can only ramp linearly — and a curve the preview
+        # showed and the export did not would be worse than no curve.
+        return 0
+    _assert_unlocked(timeline, [clip])
+    shape = max(min(FADE_SHAPES), min(max(FADE_SHAPES), int(shape)))
+    if edge == "in":
+        clip.fade_in_shape = shape
+    else:
+        clip.fade_out_shape = shape
+    return shape
+
+
 def clear_clip_fades(timeline: Timeline, clips: Sequence[Clip]) -> list[Clip]:
-    targets = _audio_only(clips)
+    targets = [clip for clip in clips if not clip.is_title]
     if not targets:
         return []
     _assert_unlocked(timeline, targets)
@@ -763,6 +963,8 @@ def clear_clip_fades(timeline: Timeline, clips: Sequence[Clip]) -> list[Clip]:
     for clip in targets:
         clip.fade_in = 0
         clip.fade_out = 0
+        clip.fade_in_shape = 0
+        clip.fade_out_shape = 0
     return targets
 
 
@@ -830,7 +1032,9 @@ def _video_only(clips: Sequence[Clip]) -> list[Clip]:
     reach the picture. Gain cannot work that way because a video clip has no
     level to set; a framing has exactly one place to land.
     """
-    return [clip for clip in clips if clip.kind == "video"]
+    # Not an overlaid image: that has a placement, not a framing, and a zoom
+    # set on one would be saved, shown nowhere, and puzzle someone later.
+    return [clip for clip in clips if clip.kind == "video" and not clip.still]
 
 
 def set_framing(
@@ -1013,6 +1217,10 @@ def set_dissolve(timeline: Timeline, clip: Clip, frames: int) -> int:
     """
     if clip.kind != "video":
         raise TimelineError("a dissolve is a picture transition")
+    if clip.is_overlay:
+        raise TimelineError(
+            "an image or a title is laid over the picture — fade it in instead"
+        )
 
     track = timeline.track_of(clip)
     _assert_unlocked(timeline, [clip])

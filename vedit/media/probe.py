@@ -17,6 +17,19 @@ from vedit.core.ffmpeg import FFmpegError, probe_json
 from vedit.core.timebase import TimeBase, nearest_standard_rate
 
 
+# Files that are one picture rather than a run of them. Decided by name, like
+# everything else about import: these are the formats a camera, a screenshot
+# tool or a designer hands over, and ffmpeg reads all of them.
+IMAGE_SUFFIXES = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+)
+
+# How much "source" a still is treated as having. A picture has no length of
+# its own, so it is given a long one: the clip made from it starts short and
+# can be dragged out as far as anyone will want, through the ordinary trim.
+STILL_SOURCE_SECONDS = 3600
+
+
 class UnsupportedMedia(Exception):
     """The file exists but has no stream we can use."""
 
@@ -73,6 +86,8 @@ class MediaInfo:
     size: int              # bytes
     video: VideoStream | None
     audio: AudioStream | None
+    # One picture, held for as long as its clip lasts. See `IMAGE_SUFFIXES`.
+    still: bool = False
 
     @property
     def name(self) -> str:
@@ -97,6 +112,9 @@ class MediaInfo:
     def describe(self) -> str:
         """One-line summary for the pool's detail column."""
         parts: list[str] = []
+        if self.still and self.video is not None:
+            width, height = self.video.display_size
+            return f"{width}×{height} · still image · {self.video.codec}"
         if self.video is not None:
             width, height = self.video.display_size
             parts.append(f"{width}×{height}")
@@ -267,7 +285,12 @@ def probe(path: str | Path) -> MediaInfo:
     if video is None and audio is None:
         raise UnsupportedMedia(f"{path.name} has no usable stream")
 
-    duration = _duration_of(container)
+    # A picture: one frame, no sound, and a duration that is either absent or
+    # one frame long. Only by name — an image sequence or a one-frame video
+    # with another extension is left to behave as the video it claims to be.
+    still = video is not None and audio is None and path.suffix.lower() in IMAGE_SUFFIXES
+
+    duration = Fraction(STILL_SOURCE_SECONDS) if still else _duration_of(container)
     if duration is None:
         # Some MKV and MPEG-TS files carry no container duration; fall back to the
         # longest stream, then to a frame count.
@@ -287,4 +310,5 @@ def probe(path: str | Path) -> MediaInfo:
         size=_int_of(container, "size") or path.stat().st_size,
         video=video,
         audio=audio,
+        still=still,
     )

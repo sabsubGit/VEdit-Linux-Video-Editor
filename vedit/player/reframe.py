@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
@@ -35,6 +35,14 @@ from vedit.tools import Tool
 HANDLE = 13          # side of the square corner grips, in pixels
 EDGE_GRAB = 18       # how far from a corner still counts as grabbing it
 WHEEL_STEP = 1.12    # zoom per wheel notch
+
+
+# Half the side of the square grip at each corner of an overlaid image.
+STILL_GRIP_PX = 5
+
+
+def _distance(a: QPointF, b: QPointF) -> float:
+    return ((a.x() - b.x()) ** 2 + (a.y() - b.y()) ** 2) ** 0.5
 
 
 class ReframeOverlay(QWidget):
@@ -49,6 +57,9 @@ class ReframeOverlay(QWidget):
     zoomed = Signal(object)        # Framing, from a box dragged with the Zoom tool
     title_moved = Signal(object, object)     # clip, Title — live during a drag
     title_committed = Signal(object, object)  # clip, Title — once, on release
+    still_moved = Signal(object, object)      # clip, Placement — live during a drag
+    still_committed = Signal(object, object)  # clip, Placement — once, on release
+    still_picked = Signal(object)             # clip — it was clicked on
     # The picture's rectangle changed, so anything anchored to it is now stale.
     # The corner handles recover on their own because they are computed from
     # `picture_rect()` every time they are drawn or hit-tested; the title grab
@@ -81,6 +92,16 @@ class ReframeOverlay(QWidget):
         # without this the commit would compare the clip against itself and
         # decide nothing had changed.
         self._title_now = None
+        # Still images under the playhead: (clip, rect, selected). They can be
+        # dragged to move and dragged by a corner to resize, like the titles
+        # can be dragged — with no tool held, because the image is right there.
+        self._stills: list = []
+        self._still_clip = None
+        self._still_start = None
+        self._still_now = None
+        self._still_grip: str | None = None     # "move" or "size"
+        self._still_rect = QRect()
+        self._still_hover = None
 
         self._build_bar()
         self.setMouseTracking(True)
@@ -168,6 +189,53 @@ class ReframeOverlay(QWidget):
         """
         self._titles = list(titles)
         self._update_visibility()
+        self.update()
+
+    def set_stills(self, stills: list) -> None:
+        """The still images on screen, as (clip, rect, selected) in widget
+        coordinates, lowest lane first."""
+        self._stills = list(stills)
+        self._update_visibility()
+        self.update()
+
+    def _still_at(self, pos: QPoint):
+        """The image under the pointer and what a drag from there would do.
+
+        Not while Reframe or Zoom is held: those tools are aimed at the shot,
+        and an image lying over it would otherwise take every click meant for
+        the picture underneath.
+        """
+        if self._enabled and self._active:
+            return None
+        # Topmost first, for the reason titles are.
+        for clip, rect, _selected in reversed(self._stills):
+            for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+                if (pos - corner).manhattanLength() <= STILL_GRIP_PX * 2:
+                    return clip, rect, "size"
+            if rect.contains(pos):
+                return clip, rect, "move"
+        return None
+
+    def _drag_still(self, pos: QPoint) -> None:
+        """Move or resize the picked-up image."""
+        frame = self.picture_rect()
+        if frame.width() <= 0 or self._still_start is None:
+            return
+        if self._still_grip == "size":
+            # About its own centre, by how much further from it the pointer is
+            # now than when the corner was picked up.
+            centre = QPointF(self._still_rect.center())
+            was = max(1.0, _distance(QPointF(self._press), centre))
+            now = _distance(QPointF(pos), centre)
+            moved = self._still_start.moved(scale=self._still_start.scale * now / was)
+        else:
+            moved = self._still_start.moved(
+                dx=(pos.x() - self._press.x()) / frame.width(),
+                dy=(pos.y() - self._press.y()) / max(1, frame.height()),
+            )
+        self._still_now = moved
+        self.still_moved.emit(self._still_clip, moved)
+        self.status_message.emit(f"Image: {moved.scale * 100:.0f}% of the frame")
         self.update()
 
     def _title_at(self, pos: QPoint):
@@ -280,7 +348,9 @@ class ReframeOverlay(QWidget):
         # Also visible when there is a title to grab: dragging a caption into
         # place should not need a tool armed first, because the words are right
         # there and reaching for them is the obvious move.
-        self.setVisible((self._enabled and self._active) or bool(self._titles))
+        self.setVisible(
+            (self._enabled and self._active) or bool(self._titles) or bool(self._stills)
+        )
 
     @property
     def framing(self) -> Framing:
@@ -341,6 +411,16 @@ class ReframeOverlay(QWidget):
             event.accept()
             return
 
+        picked = self._still_at(event.position().toPoint())
+        if picked is not None:
+            self._still_clip, self._still_rect, self._still_grip = picked
+            self._still_start = self._still_now = self._still_clip.place
+            self._press = event.position().toPoint()
+            self._dragging = True
+            self.still_picked.emit(self._still_clip)
+            event.accept()
+            return
+
         if not self._active:
             event.ignore()
             return
@@ -366,6 +446,22 @@ class ReframeOverlay(QWidget):
         if not self._dragging and self._title_at(pos) is not None:
             self.setCursor(Qt.SizeAllCursor)
             return
+
+        if self._still_clip is not None and self._dragging:
+            self._drag_still(pos)
+            event.accept()
+            return
+        if not self._dragging:
+            hovered = self._still_at(pos)
+            hover_clip = hovered[0] if hovered else None
+            if hover_clip is not self._still_hover:
+                self._still_hover = hover_clip
+                self.update()
+            if hovered is not None:
+                self.setCursor(Qt.SizeFDiagCursor if hovered[2] == "size" else Qt.SizeAllCursor)
+                return
+            if not (self._enabled and self._active):
+                self.unsetCursor()
 
         if self._tool is Tool.ZOOM:
             if self._dragging:
@@ -416,6 +512,14 @@ class ReframeOverlay(QWidget):
             self._dragging = False
             if moved is not None and moved != start:
                 self.title_committed.emit(clip, moved)
+            event.accept()
+            return
+        if self._still_clip is not None:
+            clip, start, moved = self._still_clip, self._still_start, self._still_now
+            self._still_clip = self._still_start = self._still_now = self._still_grip = None
+            self._dragging = False
+            # Always, even unchanged: the preview has to be handed back.
+            self.still_committed.emit(clip, moved if moved is not None else start)
             event.accept()
             return
         if not self._dragging:
@@ -507,6 +611,37 @@ class ReframeOverlay(QWidget):
 
     # -- painting --------------------------------------------------------------
 
+    def _paint_stills(self, painter: QPainter) -> None:
+        """An outline and four corner grips on the image that is selected,
+        being pointed at, or being dragged — and on no other, so playback is
+        not watched through a set of boxes."""
+        dragged = self._still_clip
+        for clip, rect, selected in self._stills:
+            if not (selected or clip is self._still_hover or clip is dragged):
+                continue
+            if clip is dragged and self._still_now is not None:
+                rect = self.surface.still_rect(self._still_size(clip), self._still_now)
+            outline = QColor(theme.ACCENT)
+            outline.setAlpha(230)
+            painter.setPen(QPen(outline, 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
+            painter.setPen(QPen(theme.BG_DARKEST, 1))
+            painter.setBrush(theme.ACCENT)
+            for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+                painter.drawRect(
+                    corner.x() - STILL_GRIP_PX, corner.y() - STILL_GRIP_PX,
+                    STILL_GRIP_PX * 2, STILL_GRIP_PX * 2,
+                )
+
+    def _still_size(self, clip) -> tuple[int, int]:
+        for found, rect, _selected in self._stills:
+            if found is clip:
+                # Any size of the right shape will do: the placement turns it
+                # into a rectangle by its proportions alone.
+                return max(1, rect.width()), max(1, rect.height())
+        return 1, 1
+
     def paintEvent(self, event) -> None:
         rect = self.picture_rect()
         if rect.isEmpty():
@@ -514,6 +649,13 @@ class ReframeOverlay(QWidget):
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        self._paint_stills(painter)
+        if not (self._enabled and self._active):
+            # Only here for a title or an image to be grabbed: the grid and the
+            # frame border belong to the tools, and drawing them now would say
+            # one was armed.
+            painter.end()
+            return
 
         # A thirds grid, faint: it is what people actually reframe against, and
         # it doubles as the signal that the tool is armed.

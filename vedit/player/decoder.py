@@ -21,9 +21,11 @@ from pathlib import Path
 import av
 import av.error
 import numpy as np
-from PySide6.QtGui import QImage
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage, QImageReader
 
 from vedit.core.timebase import TimeBase
+from vedit.media.probe import IMAGE_SUFFIXES
 from vedit.player.segments import Playlist, Segment
 
 QUEUE_DEPTH = 8
@@ -71,6 +73,10 @@ def _to_qimage(frame) -> QImage:
     and 1280 are already aligned, which is why this only shows up on unusual
     sizes.
     """
+    if isinstance(frame, _StillFrame):
+        # Already a picture, and never written to: every frame of a still can
+        # share the one image.
+        return frame.image
     array = frame.to_ndarray(format="rgb24")
     if not array.flags["C_CONTIGUOUS"]:
         array = np.ascontiguousarray(array)
@@ -118,6 +124,70 @@ class _OpenSource:
             self.container.close()
         except Exception:
             pass
+
+
+# A photograph is far larger than any viewer; it is brought down once, when it
+# is opened, rather than rescaled on every repaint.
+STILL_MAX_EDGE = 1920
+
+
+class _StillFrame:
+    """Stands in for a decoded frame: the one picture, at some time."""
+
+    __slots__ = ("image", "seconds")
+
+    def __init__(self, image: QImage, seconds: float) -> None:
+        self.image = image
+        self.seconds = seconds
+
+
+class _StillSource:
+    """A still image, answering to the same calls as an open video.
+
+    The decode loop asks a source to seek and then pulls frames from it, each
+    of which says where in the source it belongs. A picture has every frame and
+    they are all the same, so this hands back the one image stamped with
+    successive times from wherever it was last sought to. Nothing else in the
+    decoder has to know a still is not a film.
+    """
+
+    def __init__(self, path: Path, frame_seconds: float) -> None:
+        reader = QImageReader(str(path))
+        # Phones store a portrait photo sideways with a note saying so.
+        reader.setAutoTransform(True)
+        image = reader.read()
+        if image.isNull():
+            raise ValueError(f"{path.name} could not be read as an image")
+        if max(image.width(), image.height()) > STILL_MAX_EDGE:
+            image = image.scaled(
+                STILL_MAX_EDGE, STILL_MAX_EDGE, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+        self._image = image.convertToFormat(QImage.Format_RGB888)
+        self._step = frame_seconds
+        self._at = 0.0
+        self._frames = None
+
+    def seek(self, seconds: float) -> None:
+        self._at = max(0.0, seconds)
+        self._frames = None
+
+    def _run(self):
+        index = 0
+        while True:
+            yield _StillFrame(self._image, self._at + index * self._step)
+            index += 1
+
+    def frames(self):
+        if self._frames is None:
+            self._frames = self._run()
+        return self._frames
+
+    @staticmethod
+    def seconds_of(frame) -> float:
+        return frame.seconds
+
+    def close(self) -> None:
+        pass
 
 
 class VideoDecoder:
@@ -256,7 +326,12 @@ class VideoDecoder:
 
         if self._source is None or self._source_path != segment.path:
             self._close_source()
-            self._source = _OpenSource(segment.path)
+            if segment.path.suffix.lower() in IMAGE_SUFFIXES:
+                self._source = _StillSource(
+                    segment.path, float(self.timebase.frame_duration())
+                )
+            else:
+                self._source = _OpenSource(segment.path)
             self._source_path = segment.path
 
         self._segment = segment

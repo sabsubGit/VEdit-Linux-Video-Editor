@@ -16,7 +16,7 @@ from vedit.core.timebase import TimeBase
 from vedit.media.pool import MediaPool
 from vedit.media.proxy import ProxyManager
 from vedit.timeline.levels import from_db
-from vedit.timeline.model import Clip, Timeline, Track
+from vedit.timeline.model import Clip, Timeline, Track, fade_power
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +40,10 @@ class Segment:
     gain: float = 1.0
     fade_in: int = 0       # timeline frames from tl_start
     fade_out: int = 0      # timeline frames ending at tl_end
+    # The exponent each fade's ramp is raised to; 1.0 is a straight line. The
+    # number rather than the shape's key, for the same reason gain is linear.
+    fade_in_power: float = 1.0
+    fade_out_power: float = 1.0
     # How far into a cross dissolve this segment sits, so the viewer can mix
     # the outgoing shot under it. Zero for everything that is not a transition.
     dissolve: int = 0
@@ -152,6 +156,8 @@ def build_playlist(
                 gain=from_db(clip.gain_db) if clip.kind == "audio" else 1.0,
                 fade_in=clip.fade_in if clip.kind == "audio" else 0,
                 fade_out=clip.fade_out if clip.kind == "audio" else 0,
+                fade_in_power=fade_power(clip.fade_in_shape),
+                fade_out_power=fade_power(clip.fade_out_shape),
             )
         )
         cursor = clip.tl_end
@@ -204,7 +210,7 @@ def build_video_playlist(
         # occlude the lane below the way a shot would.
         for track in lanes:
             found = track.clip_at(start)
-            if found is not None and found.enabled and not found.is_title:
+            if found is not None and found.enabled and not found.is_overlay:
                 winner, winning_track = found, track
 
         if winner is None:

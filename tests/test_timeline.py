@@ -304,14 +304,16 @@ class TestMove:
         assert timeline.video_tracks[0].clips[0].tl_start == 200
         assert timeline.audio_tracks[0].clips[0].tl_start == 200, "audio followed video"
 
-    def test_move_onto_occupied_space_is_refused(self, linked):
+    def test_move_onto_a_clip_that_is_already_there_is_refused(self, linked):
+        """The second pair dragged back over the first: the first is already
+        under the drop point, and making room would mean cutting it in two."""
         with pytest.raises(TimelineError, match="in the way"):
-            ops.move_clips(linked, [linked.video_tracks[0].clips[0]], 100)
+            ops.move_clips(linked, [linked.video_tracks[0].clips[1]], -50)
 
     def test_failed_move_leaves_the_timeline_untouched(self, linked):
         before = [(c.tl_start, c.tl_end) for c in linked.video_tracks[0].clips]
         with pytest.raises(TimelineError):
-            ops.move_clips(linked, [linked.video_tracks[0].clips[0]], 100)
+            ops.move_clips(linked, [linked.video_tracks[0].clips[1]], -50)
         assert [(c.tl_start, c.tl_end) for c in linked.video_tracks[0].clips] == before
 
     def test_dragging_before_zero_clamps(self, timeline):
@@ -468,7 +470,7 @@ class TestUndo:
         stack = UndoStack(linked)
         before = self._state(linked)
         with pytest.raises(TimelineError):
-            stack.apply("bad move", lambda t: ops.move_clips(t, [t.video_tracks[0].clips[0]], 100))
+            stack.apply("bad move", lambda t: ops.move_clips(t, [t.video_tracks[0].clips[1]], -50))
         assert self._state(linked) == before
         assert not stack.can_undo, "a failed edit must not enter the history"
 
@@ -664,11 +666,15 @@ class TestLevelOps:
     def test_set_clip_fade_clamps_to_the_clip(self, timeline, audio_clip):
         assert ops.set_clip_fade(timeline, audio_clip, "in", 500) == 100
 
-    def test_set_clip_fade_ignores_video(self, timeline):
+    def test_set_clip_fade_works_on_video_too(self, timeline):
+        """A fade on picture is to and from black; it used to be refused."""
         video = make_clip(length=100, kind="video")
         timeline.video_tracks[0].insert(video)
-        assert ops.set_clip_fade(timeline, video, "in", 10) == 0
-        assert video.fade_in == 0
+        assert ops.set_clip_fade(timeline, video, "in", 10) == 10
+        assert ops.set_clip_fade(timeline, video, "out", 500) == 90, "stops at the other fade"
+        assert (video.fade_in, video.fade_out) == (10, 90)
+        ops.clear_clip_fades(timeline, [video])
+        assert not video.has_fades
 
     def test_clear_clip_fades(self, timeline, audio_clip):
         audio_clip.fade_in, audio_clip.fade_out = 10, 20

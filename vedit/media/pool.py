@@ -27,6 +27,8 @@ SCANNABLE_SUFFIXES = frozenset(
         # audio
         ".wav", ".aiff", ".aif", ".mp3", ".m4a", ".aac", ".flac", ".opus", ".ogg",
         ".wma", ".ac3", ".eac3", ".caf",
+        # stills
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff",
     }
 )
 
@@ -80,6 +82,8 @@ class MediaPool(QAbstractTableModel):
             if column == 0:
                 return info.name
             if column == 1:
+                if info.still:
+                    return "Still"
                 return self._timebase.frames_to_timecode(info.frame_count(self._timebase))
             if column == 2:
                 return info.describe()

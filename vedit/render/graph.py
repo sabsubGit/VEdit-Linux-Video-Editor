@@ -31,15 +31,31 @@ from pathlib import Path
 
 from vedit.core.ffmpeg import ffmpeg_path
 from vedit.media.pool import MediaPool
+from vedit.media.probe import STILL_SOURCE_SECONDS
 from vedit.render.presets import Preset
 from vedit.timeline.framing import IDENTITY, Framing, Region, window
+from vedit.timeline.placement import Placement, placed_rect
 from vedit.timeline import titles as titles_mod
 from vedit.timeline.levels import from_db
-from vedit.timeline.model import Timeline, Track
+from vedit.timeline.model import FADE_SHAPES, Timeline, Track
 
 
 class RenderError(Exception):
     """The timeline cannot be rendered as configured."""
+
+
+@dataclass(frozen=True, slots=True)
+class StillLayer:
+    """One still image laid over a piece of the picture."""
+
+    input_index: int
+    size: tuple[int, int]        # the image's own width and height, as displayed
+    place: Placement
+    # Its fade, on transparency, measured across the whole clip like a shot's.
+    fade_in: int = 0
+    fade_out: int = 0
+    clip_offset: int = 0
+    clip_frames: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +85,14 @@ class Piece:
     # A punch-in covering part of the clip, clip-local like the offset above and
     # for the same reason.
     zoom: Region | None = None
+    # Picture fades, to and from black, in project frames and measured across
+    # the whole clip like a move: a clip cut into pieces by a lane above it
+    # must not restart its fade at each one.
+    vfade_in: int = 0
+    vfade_out: int = 0
+    # How each fade is bent, sound or picture: a key of `FADE_SHAPES`.
+    fade_in_shape: int = 0
+    fade_out_shape: int = 0
     # The shot this one dissolves in from, as a whole Piece of its own: the
     # outgoing clip carries its own speed, direction and picture into the
     # transition, so nothing less than a full piece will describe it.
@@ -78,6 +102,82 @@ class Piece:
     # shot — it is words on top of one, and the timeline's "highest lane wins"
     # rule would otherwise make a caption hide the thing it captions.
     titles: tuple = ()
+    # Still images over this piece, lowest lane first. Layers on the piece
+    # below for the reason titles are: an image is drawn over a shot, and must
+    # not hide it the way a shot on a higher lane would.
+    stills: tuple = ()
+
+
+def _picture_fade(piece: Piece, fps: Fraction, *, alpha: bool = False) -> str:
+    """The clause that fades a piece to or from black, or nothing.
+
+    ffmpeg's `fade` counts frames from the first one it is given and cannot be
+    told to begin partway through, which a piece starting in the middle of its
+    clip's fade needs. So such a piece is given the missing frames at its head
+    (`tpad`), faded as though it began where the fade does, and has them taken
+    off again — the frames that remain are exactly as dark as they would have
+    been in an uncut clip.
+    """
+    if piece.vfade_in <= 0 and piece.vfade_out <= 0:
+        return ""
+    length = max(1, int(round(piece.duration * float(fps))))
+    offset = piece.clip_offset
+    bent = (piece.vfade_in > 0 and piece.fade_in_shape != 0) or (
+        piece.vfade_out > 0 and piece.fade_out_shape != 0
+    )
+    if bent:
+        return _curved_picture_fade(piece, length)
+    # Where each fade starts, counted from this piece's first frame. Negative
+    # means it began before the piece did.
+    starts: list[tuple[str, int, int]] = []
+    if piece.vfade_in > 0 and offset < piece.vfade_in:
+        starts.append(("in", -offset, piece.vfade_in))
+    out_start = piece.clip_frames - piece.vfade_out - offset
+    if piece.vfade_out > 0 and out_start < length:
+        starts.append(("out", out_start, piece.vfade_out))
+    if not starts:
+        return ""
+
+    pad = max(0, *(-start for _, start, _ in starts))
+    clause = f"tpad=start={pad}," if pad else ""
+    # On transparency for an overlaid image, which fades to nothing rather
+    # than to black.
+    channel = ":alpha=1" if alpha else ""
+    for kind, start, frames in starts:
+        clause += f"fade=t={kind}:s={start + pad}:n={frames}{channel},"
+    if pad:
+        clause += f"trim=start_frame={pad},setpts=PTS-STARTPTS,"
+    return clause
+
+
+def _curved_picture_fade(piece: Piece, length: int) -> str:
+    """A picture fade whose line is bent.
+
+    `fade` only draws straight lines, so this is `eq` instead, told afresh on
+    every frame how much of the picture to let through. Scaling a picture
+    towards black is three things in YUV: luma towards 16 (contrast, plus the
+    brightness that moves its pivot from mid-grey down to black) and both
+    chroma planes towards neutral (saturation). `n` counts this piece's frames
+    from zero, and the piece's offset into its clip is added to it — so unlike
+    `fade` this needs no padding to begin partway through.
+    """
+    offset = piece.clip_offset
+    terms = []
+    if piece.vfade_in > 0 and offset < piece.vfade_in:
+        power = FADE_SHAPES[piece.fade_in_shape][0]
+        terms.append(f"pow(clip((n+{offset})/{piece.vfade_in},0,1),{power:.6f})")
+    if piece.vfade_out > 0 and piece.clip_frames - piece.vfade_out - offset < length:
+        power = FADE_SHAPES[piece.fade_out_shape][0]
+        left = piece.clip_frames - offset
+        terms.append(f"pow(clip(({left}-n)/{piece.vfade_out},0,1),{power:.6f})")
+    if not terms:
+        return ""
+    level = terms[0] if len(terms) == 1 else f"min({terms[0]},{terms[1]})"
+    # (16 - 128) / 255: how far the luma pivot has to move, at full fade.
+    return (
+        f"eq=contrast='{level}':brightness='-0.439216*(1-{level})'"
+        f":saturation='{level}':eval=frame,"
+    )
 
 
 def _gap(timeline: Timeline, from_frame: int, to_frame: int) -> Piece:
@@ -102,7 +202,9 @@ def _piece_for(clip, timeline: Timeline, inputs: dict[str, int], start: int, end
     framing, rotation, flipped = IDENTITY, 0, False
     framing_end, clip_offset, clip_frames = None, 0, 0
     zoom = None
+    vfade_in = vfade_out = 0
     if clip.kind == "video":
+        vfade_in, vfade_out = clip.fade_in, clip.fade_out
         framing, rotation, flipped = clip.framing, clip.rotation, clip.flipped
         framing_end = clip.framing_end if clip.moves else None
         clip_offset = start - clip.tl_start
@@ -134,6 +236,10 @@ def _piece_for(clip, timeline: Timeline, inputs: dict[str, int], start: int, end
         clip_offset,
         clip_frames,
         zoom,
+        vfade_in=vfade_in,
+        vfade_out=vfade_out,
+        fade_in_shape=clip.fade_in_shape,
+        fade_out_shape=clip.fade_out_shape,
     )
 
 
@@ -153,8 +259,12 @@ def _dissolve_under(
     outgoing, frames = found
     if pool.info_for(outgoing.media_id) is None:
         return None
-    return _piece_for(
-        outgoing, timeline, inputs, outgoing.tl_end, outgoing.tl_end + frames
+    # Without its fades: this span lies past the end of the clip, where a fade
+    # out has already reached black, and a dissolve *from* black is a fade in.
+    return replace(
+        _piece_for(outgoing, timeline, inputs, outgoing.tl_end, outgoing.tl_end + frames),
+        vfade_in=0,
+        vfade_out=0,
     )
 
 
@@ -187,16 +297,17 @@ def _video_pieces(timeline: Timeline, inputs: dict[str, int], pool: MediaPool) -
         winning_track = None
         for track in lanes:
             found = track.clip_at(start)
-            if found is None or not found.enabled or found.is_title:
+            if found is None or not found.enabled or found.is_overlay:
                 continue
             if pool.info_for(found.media_id) is not None:
                 winner, winning_track = found, track
 
         overlay = tuple(clip.title for clip in timeline.titles_at(start))
+        layers = _still_layers(timeline, inputs, pool, start)
         if winner is None:
-            # Nothing but words: they go over black, which is what a title card
-            # is. Still a gap piece, so it costs no decoding.
-            pieces.append(replace(_gap(timeline, start, end), titles=overlay))
+            # Nothing but words and images: they go over black, which is what a
+            # title card is. Still a gap piece, so it costs no decoding.
+            pieces.append(replace(_gap(timeline, start, end), titles=overlay, stills=layers))
             continue
 
         piece = _piece_for(winner, timeline, inputs, start, end)
@@ -204,8 +315,75 @@ def _video_pieces(timeline: Timeline, inputs: dict[str, int], pool: MediaPool) -
             under = _dissolve_under(winning_track, winner, timeline, inputs, pool)
             if under is not None:
                 piece = replace(piece, under=under)
-        pieces.append(replace(piece, titles=overlay))
+        pieces.append(replace(piece, titles=overlay, stills=layers))
     return pieces
+
+
+def _still_layers(
+    timeline: Timeline, inputs: dict[str, int], pool: MediaPool, frame: int
+) -> tuple[StillLayer, ...]:
+    """The still images over a frame, as layers, lowest lane first."""
+    layers: list[StillLayer] = []
+    for clip in timeline.stills_at(frame):
+        info = pool.info_for(clip.media_id)
+        if info is None or info.video is None or clip.media_id not in inputs:
+            continue
+        layers.append(
+            StillLayer(
+                input_index=inputs[clip.media_id],
+                size=info.video.display_size,
+                place=clip.place,
+                fade_in=clip.fade_in,
+                fade_out=clip.fade_out,
+                clip_offset=frame - clip.tl_start,
+                clip_frames=clip.duration,
+            )
+        )
+    return tuple(layers)
+
+
+def _layer_stills(
+    piece: Piece, label: str, width: int, height: int, fps: Fraction
+) -> list[str]:
+    """Lay a piece's still images over `[{label}b]`, ending on `[{label}]`.
+
+    Each image is its own short branch: the looped input cut to the piece's
+    length, scaled to the size its placement gives it, kept in a format with
+    transparency, and faded on that transparency if it fades. Then they are
+    stacked onto the picture one at a time, lowest lane first. Words go on
+    after all of them, so a caption is never hidden behind a logo.
+    """
+    filters: list[str] = []
+    current = f"{label}b"
+    for number, layer in enumerate(piece.stills):
+        rect = placed_rect(layer.place, layer.size, (width, height))
+        layer_w, layer_h = max(1, round(rect.width)), max(1, round(rect.height))
+        fade = _picture_fade(
+            Piece(
+                None, 0.0, 0.0, piece.duration,
+                clip_offset=layer.clip_offset, clip_frames=layer.clip_frames,
+                vfade_in=layer.fade_in, vfade_out=layer.fade_out,
+            ),
+            fps,
+            alpha=True,
+        )
+        branch = f"{label}s{number}"
+        filters.append(
+            f"[{layer.input_index}:v]"
+            f"trim=duration={piece.duration:.6f},setpts=PTS-STARTPTS,"
+            f"scale={layer_w}:{layer_h},format=rgba,"
+            f"{fade}"
+            f"null[{branch}]"
+        )
+        last = number == len(piece.stills) - 1
+        out = f"{label}c" if last else f"{label}o{number}"
+        filters.append(
+            f"[{current}][{branch}]"
+            f"overlay=x={round(rect.x)}:y={round(rect.y)}:format=auto[{out}]"
+        )
+        current = out
+    filters.append(f"[{current}]{_titles(piece, width, height)}format=yuv420p[{label}]")
+    return filters
 
 
 def _even(value: float, *, minimum: int) -> int:
@@ -429,11 +607,20 @@ def _shaping(piece: Piece) -> str:
     if piece.gain != 1.0:
         clauses += f",volume={piece.gain:.6f}"
     if piece.fade_in > 0.0:
-        clauses += f",afade=t=in:st=0:d={piece.fade_in:.6f}"
+        clauses += f",afade=t=in:st=0:d={piece.fade_in:.6f}{_afade_curve(piece.fade_in_shape)}"
     if piece.fade_out > 0.0:
         start = max(0.0, piece.duration - piece.fade_out)
-        clauses += f",afade=t=out:st={start:.6f}:d={piece.fade_out:.6f}"
+        clauses += (
+            f",afade=t=out:st={start:.6f}:d={piece.fade_out:.6f}"
+            f"{_afade_curve(piece.fade_out_shape)}"
+        )
     return clauses
+
+
+def _afade_curve(shape: int) -> str:
+    """The `curve=` option for a bent fade. Nothing for a straight one, so a
+    timeline of plain fades produces the command it always did."""
+    return f":curve={FADE_SHAPES[shape][1]}" if shape in FADE_SHAPES and shape != 0 else ""
 
 
 def _audio_pieces(track: Track, timeline: Timeline, inputs: dict[str, int], pool: MediaPool) -> list[Piece]:
@@ -479,6 +666,17 @@ def build_command(
         if info is None:
             continue
         inputs[media_id] = len(inputs)
+        if getattr(info, "still", False):
+            # One picture, read again and again at the project rate so that
+            # `trim` has a run of frames to cut a span from. The `-t` bounds it:
+            # a looped input never ends by itself, and nothing downstream needs
+            # more of it than the timeline is long.
+            rate = timeline.timebase.fps
+            input_args += [
+                "-loop", "1",
+                "-framerate", f"{rate.numerator}/{rate.denominator}",
+                "-t", f"{STILL_SOURCE_SECONDS}",
+            ]
         input_args += ["-i", str(info.path)]
 
     if not inputs and not any(clip.is_title for clip in timeline.all_clips()):
@@ -552,6 +750,9 @@ def build_command(
             # A framing that travels goes after the rate change, so its
             # frame counter counts project frames.
             f"{_move(piece, width, height, fps)}"
+            # The fade darkens the finished picture, and comes before the
+            # words: a title over a shot fading to black stays lit.
+            f"{_picture_fade(piece, fps)}"
             # Words go on last: a caption should stay put while the shot behind
             # it moves.
             f"{_titles(piece, width, height)}"
@@ -561,8 +762,14 @@ def build_command(
 
     for index, piece in enumerate(video_pieces):
         label = f"v{index}"
+        # With images to lay over it, the picture is built without its words
+        # under another name and finished by `_layer_stills`, which puts the
+        # words on last. Without any, nothing here changes.
+        base = f"{label}b" if piece.stills else label
         if piece.under is None:
-            filters.append(video_chain(piece, label))
+            filters.append(
+                video_chain(replace(piece, titles=()) if piece.stills else piece, base)
+            )
         else:
             # A dissolve: the outgoing shot playing on into its unused source,
             # mixed into the incoming one. `offset=0` because the two branches
@@ -571,14 +778,20 @@ def build_command(
             # sum — which is what keeps the timeline's arithmetic intact.
             # Neither branch draws the titles: they would be mixed against
             # each other and fade in over themselves. They go on the result.
-            filters.append(video_chain(replace(piece.under, titles=()), f"{label}u"))
-            filters.append(video_chain(replace(piece, titles=()), f"{label}o"))
+            # Nor does either branch fade: the viewer darkens the mixed picture
+            # as one, so the fade goes on the result too.
+            plain = {"titles": (), "vfade_in": 0, "vfade_out": 0}
+            filters.append(video_chain(replace(piece.under, **plain), f"{label}u"))
+            filters.append(video_chain(replace(piece, **plain), f"{label}o"))
             filters.append(
                 f"[{label}u][{label}o]"
                 f"xfade=transition=fade:duration={piece.duration:.6f}:offset=0,"
-                f"{_titles(piece, width, height)}"
-                f"format=yuv420p[{label}]"
+                f"{_picture_fade(piece, fps)}"
+                f"{'' if piece.stills else _titles(piece, width, height)}"
+                f"format=yuv420p[{base}]"
             )
+        if piece.stills:
+            filters += _layer_stills(piece, label, width, height, fps)
         video_labels.append(f"[{label}]")
 
     lane_outputs: list[str] = []

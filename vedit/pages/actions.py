@@ -28,6 +28,35 @@ SHUTTLE_SPEEDS = (1.0, 2.0, 4.0, 8.0)
 ZOOM_STEP = 1.3
 
 
+def cut_at_playhead(project: Project, say, clips=None) -> None:
+    """Split at the playhead: the selected clips if any are under it, otherwise
+    everything.
+
+    A selection narrows the cut because it is a statement of intent — you
+    clicked this shot, so this shot is what the next command is about — and a
+    linked pair goes together, since cutting a picture and not its sound leaves
+    them out of step. With nothing selected under the playhead there is no such
+    statement, and the cut goes through every lane as it always has.
+
+    Shared by the key and the right-click menu so the two cannot disagree. The
+    menu passes the clips it was raised on, which need not be selected.
+    """
+    frame = project.playhead
+    candidates = project.selected_clips() if clips is None else clips
+    chosen = [clip for clip in candidates if clip.crosses(frame)]
+    created = project.edit(
+        "Razor", lambda t: ops.razor(t, frame, only=chosen if chosen else None)
+    )
+    if not created:
+        say("Nothing to cut at the playhead")
+    elif chosen:
+        say(
+            "Cut the selected clip"
+            + (" and the clip linked to it" if len(created) > len(chosen) else "")
+            + " — deselect to cut every lane"
+        )
+
+
 class DeleteActions(QObject):
     """Delete and Backspace for a widget that shows clips.
 
@@ -185,10 +214,7 @@ class TimelineActions(DeleteActions):
         canvas.add_title()
 
     def razor_at_playhead(self) -> None:
-        frame = self.project.playhead
-        created = self.project.edit("Razor", lambda t: ops.razor(t, frame))
-        if not created:
-            self.status_message.emit("Nothing to cut at the playhead")
+        cut_at_playhead(self.project, self.status_message.emit)
 
     def toggle_mute_selection(self) -> None:
         """Silence the selected audio, or the audio linked to selected picture."""

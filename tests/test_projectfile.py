@@ -251,7 +251,7 @@ class TestMixingFields:
         """Pinned deliberately: the number only moves when a field is added that
         an older build would drop on the next save."""
         timeline, media = project
-        assert project_to_dict(timeline, media)["version"] == 5
+        assert project_to_dict(timeline, media)["version"] == 7
 
     def test_a_version_one_file_loads_with_everything_at_unity(self, project, tmp_path):
         """Forward compatibility: the new fields all default to "as it was", so

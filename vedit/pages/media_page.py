@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
@@ -19,8 +21,8 @@ from PySide6.QtWidgets import (
 from vedit import theme
 from vedit.core.project import Project
 from vedit.media import thumbs
-from vedit.media.pool_view import MediaPoolPanel
-from vedit.media.probe import MediaInfo
+from vedit.media.browser import MediaBrowser
+from vedit.media.probe import MediaInfo, UnsupportedMedia, probe
 from vedit.pages.actions import DeleteActions
 from vedit.timeline.view import (
     AUDIO_TRACK_HEIGHT_MINI,
@@ -118,16 +120,20 @@ class DetailsPanel(QWidget):
         self._fields["Path"].setText(str(info.path))
         self._fields["Container"].setText(info.container)
         self._fields["Duration"].setText(
-            f"{timebase.frames_to_timecode(info.frame_count(timebase))}  "
-            f"({float(info.duration):.2f}s)"
+            "still image — held as long as you make its clip"
+            if info.still
+            else f"{timebase.frames_to_timecode(info.frame_count(timebase))}  "
+                 f"({float(info.duration):.2f}s)"
         )
 
         if info.video is not None:
             width, height = info.video.display_size
             rotation = f", rotated {info.video.rotation}°" if info.video.rotation else ""
             self._fields["Video"].setText(
-                f"{info.video.codec} · {width}×{height} · "
-                f"{float(info.video.fps):g} fps · {info.video.pix_fmt}{rotation}"
+                f"{info.video.codec} · {width}×{height} · {info.video.pix_fmt}{rotation}"
+                if info.still
+                else f"{info.video.codec} · {width}×{height} · "
+                     f"{float(info.video.fps):g} fps · {info.video.pix_fmt}{rotation}"
             )
         else:
             self._fields["Video"].setText("none")
@@ -147,8 +153,14 @@ class DetailsPanel(QWidget):
         if self._info is None:
             return
         paths = self.project.proxies.paths_for(self._info.media_id)
-        if paths.proxy.exists():
+        if self.project.media_for(self._info.media_id) is None:
+            # Looked at in a folder, not imported. Nothing has been prepared
+            # and nothing will be until it is used.
+            self._fields["Proxy"].setText("made when you use the clip")
+        elif paths.proxy.exists():
             self._fields["Proxy"].setText("ready")
+        elif self._info.still:
+            self._fields["Proxy"].setText("not needed — a still image")
         elif self._info.video is None:
             # There is no such thing as an audio proxy, so "generating…" here
             # was a wait that was never going to end.
@@ -289,19 +301,25 @@ class MediaPage(QWidget):
         super().__init__(parent)
         self.project = project
 
-        self.pool_panel = MediaPoolPanel(project.pool, self)
+        self.browser = MediaBrowser(project.pool, self)
+        # Kept under its old name: the window's Import action and the tests
+        # both reach for the pool panel here.
+        self.pool_panel = self.browser.pool_panel
         self.details = DetailsPanel(project, self)
         self.drop_timeline = DropTimeline(project, self)
 
-        self.pool_panel.files_dropped.connect(project.import_paths)
+        self.pool_panel.files_dropped.connect(self.import_dropped)
         self.pool_panel.remove_requested.connect(project.pool.remove_ids)
         self.pool_panel.selection_changed.connect(self.details.show_info)
         self.pool_panel.media_activated.connect(self.media_activated)
-        self.details.append_requested.connect(self.append_requested)
+        self.browser.folder_file_selected.connect(self._show_folder_file)
+        self.browser.folder_file_activated.connect(self._use_folder_file)
+        self.browser.import_requested.connect(self._import_from_folder)
+        self.details.append_requested.connect(self._append_shown)
         self.drop_timeline.status_message.connect(self.status_message)
 
         browser = QSplitter(Qt.Horizontal)
-        browser.addWidget(self.pool_panel)
+        browser.addWidget(self.browser)
         browser.addWidget(self.details)
         browser.setStretchFactor(0, 3)
         browser.setStretchFactor(1, 1)
@@ -323,6 +341,70 @@ class MediaPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(splitter)
+
+    # -- bringing media in -------------------------------------------------------
+
+    def import_dropped(self, paths: list) -> None:
+        """Files are imported; a folder is added to the list to look through.
+
+        A dropped folder used to import everything in it, which on a real
+        shoot meant minutes of proxies for clips nobody had chosen yet.
+        """
+        files = [path for path in paths if not Path(path).is_dir()]
+        for path in paths:
+            if Path(path).is_dir():
+                self.browser.add_folder(path)
+                self.status_message.emit(
+                    f"Added {Path(path).name} — drag clips from it onto the timeline"
+                )
+        if files:
+            self.project.import_paths(files)
+            self.browser.show_project_media()
+
+    def _import_from_folder(self, paths: list) -> None:
+        added = self.project.import_paths(paths)
+        self.status_message.emit(
+            f"Added {len(added)} file{'s' if len(added) != 1 else ''} to the project"
+            if added
+            else "Already in the project"
+        )
+
+    def _show_folder_file(self, path) -> None:
+        """Details for a file being looked at in a folder.
+
+        One probe, on the click: reading a file's header is quick, and it is
+        what says how long the clip is before deciding to use it. Nothing is
+        imported by looking.
+        """
+        if not path:
+            if self.browser.stack.currentWidget() is self.browser.folder_panel:
+                self.details.show_info(None)
+            return
+        try:
+            self.details.show_info(probe(path))
+        except UnsupportedMedia as exc:
+            self.details.show_info(None)
+            self.status_message.emit(str(exc))
+
+    def _use_folder_file(self, path: str) -> None:
+        """Double-click in a folder: import it and put it on the timeline."""
+        info = self.project.ensure_imported(path)
+        if info is not None:
+            self.media_activated.emit(info.media_id)
+
+    def _append_shown(self, media_id: str) -> None:
+        """The details panel's button, which may be showing a file that has
+        only been looked at so far."""
+        shown = self.details._info
+        if self.project.media_for(media_id) is None and shown is not None:
+            info = self.project.ensure_imported(shown.path)
+            if info is None:
+                return
+            media_id = info.media_id
+        self.append_requested.emit(media_id)
+
+    def shutdown(self) -> None:
+        self.browser.shutdown()
 
     def focus_default(self) -> None:
         """The pool is what the keyboard is for on this page — Delete removes

@@ -166,7 +166,9 @@ class TestIngestAnnouncesThumbnails:
         offsets: list[str] = []
 
         def fake_run(args, *, output):
-            offsets.append(args[args.index("-ss") + 1])
+            # The fallback passes no `-ss` at all rather than a zero one: a
+            # seek of any size returns nothing from a JPEG.
+            offsets.append(args[args.index("-ss") + 1] if "-ss" in args else "0")
             if float(offsets[-1]) > 0:
                 raise FFmpegError("ffmpeg produced no output", command=[], stderr="")
             output.parent.mkdir(parents=True, exist_ok=True)

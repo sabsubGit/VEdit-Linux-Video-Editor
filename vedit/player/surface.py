@@ -28,6 +28,7 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 from vedit import theme
 from vedit.timeline import titles as titles_mod
 from vedit.timeline.framing import IDENTITY, Framing, Rect, visible_source
+from vedit.timeline.placement import Placement, placed_rect
 
 DEFAULT_FRAME = (1920, 1080)
 
@@ -51,6 +52,12 @@ class VideoSurface(QWidget):
         # has faded up over it. A mix of 1.0 means there is no transition.
         self._under: tuple[QImage, Framing, int, bool] | None = None
         self._mix = 1.0
+        # How much of the picture shows through a fade: 1 is all of it, 0 is
+        # black. See `Clip.fade_level_at`.
+        self._fade = 1.0
+        # Still images laid over the picture: (image, placement, opacity),
+        # lowest lane first. See `timeline/placement.py`.
+        self._stills: tuple = ()
         self._titles: tuple = ()
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumSize(320, 180)
@@ -105,6 +112,38 @@ class VideoSurface(QWidget):
             self._under = under
             self._mix = 1.0 if under is None else mix
             self.update()
+
+    def set_fade(self, level: float) -> None:
+        """How far the clip on screen is faded towards black."""
+        level = max(0.0, min(1.0, level))
+        if level != self._fade:
+            self._fade = level
+            self.update()
+
+    def set_stills(self, stills) -> None:
+        """The still images over the frame on screen, lowest lane first, each
+        as (image, placement, opacity)."""
+        stills = tuple(stills)
+        if stills != self._stills:
+            self._stills = stills
+            self.update()
+
+    def still_rect(self, size: tuple[int, int], placement: Placement) -> QRect:
+        """Where an image of `size` with `placement` lands in the widget.
+
+        Public for the same reason `frame_rect` is: the overlay that lets an
+        image be dragged has to put its handles on the image, and a second copy
+        of this arithmetic is a second thing to get wrong.
+        """
+        frame = self.frame_rect()
+        if frame.isEmpty():
+            return QRect()
+        scale = frame.width() / self._frame[0]
+        rect = placed_rect(placement, size, self._frame)
+        return QRectF(
+            frame.x() + rect.x * scale, frame.y() + rect.y * scale,
+            rect.width * scale, rect.height * scale,
+        ).toRect()
 
     def set_titles(self, titles) -> None:
         """The titles covering the frame on screen, lowest lane first."""
@@ -196,9 +235,10 @@ class VideoSurface(QWidget):
         painter.fillRect(self.rect(), theme.BG_DARKEST)
 
         if self._image.isNull():
-            if self._titles:
-                # A title over nothing is a title card, and black is the right
-                # thing behind it — the same picture the export produces.
+            if self._titles or self._stills:
+                # A title or an image over nothing is a card, and black is the
+                # right thing behind it — the same picture the export produces.
+                self._draw_stills(painter)
                 self._draw_titles(painter)
             else:
                 painter.setPen(theme.TEXT_FAINT)
@@ -225,10 +265,43 @@ class VideoSurface(QWidget):
             self._flipped,
             opacity=self._mix,
         )
+        # A fade to black is black laid over the finished picture — both halves
+        # of a dissolve at once, which is how the export treats it too.
+        if self._fade < 1.0:
+            painter.fillRect(
+                self.frame_rect(), QColor(0, 0, 0, int(round((1.0 - self._fade) * 255)))
+            )
+        self._draw_stills(painter)
         # Words last, and outside `_draw`: a caption sits on the finished frame,
         # so it neither zooms with the shot nor fades with a transition.
         self._draw_titles(painter)
         painter.end()
+
+    def _draw_stills(self, painter: QPainter) -> None:
+        """Images over the picture, clipped to the frame the export will have.
+
+        After the fade and before the words, which is the order the export
+        builds them in: a logo is not darkened by the shot beneath it fading
+        out, and a caption is never hidden behind a logo.
+        """
+        if not self._stills:
+            return
+        frame = self.frame_rect()
+        scale = frame.width() / self._frame[0]
+        painter.save()
+        painter.setClipRect(frame)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for image, placement, opacity in self._stills:
+            if image.isNull() or opacity <= 0.0:
+                continue
+            rect = placed_rect(placement, (image.width(), image.height()), self._frame)
+            painter.setOpacity(max(0.0, min(1.0, opacity)))
+            painter.drawImage(
+                QRectF(frame.x() + rect.x * scale, frame.y() + rect.y * scale,
+                       rect.width * scale, rect.height * scale),
+                image,
+            )
+        painter.restore()
 
     def _draw_titles(self, painter: QPainter) -> None:
         """The titles over this frame, laid out by `timeline/titles.py`.

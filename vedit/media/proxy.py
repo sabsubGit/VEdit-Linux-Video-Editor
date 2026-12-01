@@ -57,6 +57,24 @@ def cache_root() -> Path:
     return Path(base) / "vedit"
 
 
+def _sweep_abandoned(root: Path, older_than_seconds: float = 86400.0) -> None:
+    """Remove temporary files left by a vedit that was killed mid-job.
+
+    Only old ones: a recent one may belong to another vedit that is still
+    running and still writing it.
+    """
+    import time
+
+    cutoff = time.time() - older_than_seconds
+    for folder in ("proxies", "thumbs", "strips", "peaks"):
+        try:
+            for path in (root / folder).glob("*.part*"):
+                if path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
 class Status(str, Enum):
     MISSING = "missing"      # nothing generated yet
     WORKING = "working"
@@ -149,6 +167,28 @@ def read_peaks(path: Path) -> tuple[int, list[tuple[int, int]]]:
     return per_second, list(zip(raw[0::2], raw[1::2]))
 
 
+def proxy_is_usable(path: Path) -> bool:
+    """Whether a proxy file can actually be played.
+
+    Existing is not enough. A proxy written by two jobs at once, or cut short,
+    can be a well-formed MP4 with no streams in it — and the player trusts a
+    proxy completely, so one of those is a clip with no picture and no sound.
+    Opening it and finding a video stream with a frame in it is the cheapest
+    check that would have caught that.
+    """
+    try:
+        import av
+
+        with av.open(str(path)) as container:
+            if not container.streams.video:
+                return False
+            for _ in container.decode(video=0):
+                return True
+        return False
+    except Exception:  # noqa: BLE001 - anything at all means "do not use it"
+        return False
+
+
 # -- the worker ---------------------------------------------------------------
 
 
@@ -160,6 +200,9 @@ class _Signals(QObject):
     strip_ready = Signal(str, str)
     failed = Signal(str, str)        # media_id, message
     progress = Signal(str, float)    # media_id, 0..1
+    # The job has stopped running, however it ended — finished, failed or
+    # cancelled. The only signal that means "this media may be requested again".
+    finished = Signal(str)           # media_id
 
 
 class _IngestJob(QRunnable):
@@ -194,7 +237,12 @@ class _IngestJob(QRunnable):
         output.parent.mkdir(parents=True, exist_ok=True)
         # The marker goes *before* the extension: ffmpeg picks its muxer from the
         # filename, so "foo.jpg.part" leaves it with no format to choose.
-        temporary = output.with_name(f"{output.stem}.part{output.suffix}")
+        # And it is this job's own name. Two writers sharing one temporary file
+        # — a second job for the same media, or a second vedit — each scribble
+        # over the other and then one renames the result into the cache.
+        temporary = output.with_name(
+            f"{output.stem}.part-{os.getpid()}-{id(self):x}{output.suffix}"
+        )
         full = [ffmpeg_path(), "-nostdin", "-v", "error", "-y", *args, str(temporary)]
 
         self._process = subprocess.Popen(
@@ -238,14 +286,20 @@ class _IngestJob(QRunnable):
         # lands past the end and decodes nothing at all.
         seek = max(float(self.info.duration) * 0.1, 0.0)
         offsets = [seek, 0.0] if seek > 0 else [0.0]
+        if self.info.still:
+            offsets = [0.0]     # one frame; there is nowhere to seek to
         width, height = THUMB_BOX
 
         failure: FFmpegError | None = None
         for offset in offsets:
             try:
+                # No seek at all for the very start: a `-ss`, even of zero, makes
+                # ffmpeg return nothing from a JPEG, so every photograph lost
+                # its thumbnail while a PNG beside it was fine.
+                seek_args = ["-ss", f"{offset:.3f}"] if offset > 0 else []
                 self._run(
                     [
-                        "-ss", f"{offset:.3f}",
+                        *seek_args,
                         "-i", str(self.info.path),
                         "-frames:v", "1",
                         "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease",
@@ -257,14 +311,26 @@ class _IngestJob(QRunnable):
             except FFmpegError as exc:
                 failure = exc
         else:
-            if not self._cancelled and failure is not None:
+            # Unless it is there anyway: the folder browser writes this same
+            # file, and losing a race to it is not a failure.
+            if not self._cancelled and failure is not None and not self.paths.thumb.exists():
                 raise failure
 
         if not self._cancelled and self.paths.thumb.exists():
             self.signals.thumb_ready.emit(self.info.media_id, str(self.paths.thumb))
 
     def _make_proxy(self) -> None:
-        if self.info.video is None or self.paths.proxy.exists():
+        if self.info.video is None:
+            return
+        if self.paths.proxy.exists():
+            if proxy_is_usable(self.paths.proxy):
+                return
+            # A damaged proxy from an earlier run. Left in place it would be
+            # trusted for ever, because "exists" was all anyone checked.
+            self.paths.proxy.unlink(missing_ok=True)
+        if self.info.still:
+            # The player holds the one decoded picture; a video file made out
+            # of it would be a slower way to show the same thing.
             return
         width, height = self.info.video.display_size
         if height <= PROXY_HEIGHT:
@@ -287,8 +353,14 @@ class _IngestJob(QRunnable):
         args += ["-movflags", "+faststart"]
 
         self._run(args, output=self.paths.proxy)
-        if not self._cancelled and self.paths.proxy.exists():
-            self.signals.proxy_ready.emit(self.info.media_id, str(self.paths.proxy))
+        if self._cancelled or not self.paths.proxy.exists():
+            return
+        if not proxy_is_usable(self.paths.proxy):
+            # Better no proxy than a bad one: without it the player reads the
+            # original, which is slower but is the footage.
+            self.paths.proxy.unlink(missing_ok=True)
+            raise FFmpegError("the proxy came out unreadable", command=[], stderr="")
+        self.signals.proxy_ready.emit(self.info.media_id, str(self.paths.proxy))
 
     def _make_filmstrip(self) -> None:
         """Tile periodic frames into one sprite sheet for the timeline.
@@ -306,21 +378,41 @@ class _IngestJob(QRunnable):
         width, height = self.info.video.display_size
         plan = filmstrip_plan(duration, width / height if height else 16 / 9)
         source = self.paths.proxy if self.paths.proxy.exists() else self.info.path
-        rows = max(1, -(-plan["count"] // plan["columns"]))
-
-        self._run(
-            [
-                "-i", str(source),
-                "-vf", (
-                    f"fps=1/{plan['interval']:.6f},"
-                    f"scale={plan['cell_width']}:{plan['cell_height']},"
-                    f"tile={plan['columns']}x{rows}:padding=0"
-                ),
-                "-frames:v", "1",
-                "-q:v", "4",
-            ],
-            output=self.paths.strip,
-        )
+        if self.info.still:
+            # Every cell of a still's strip is the same picture, so a row of
+            # them is enough for the timeline to tile; sampling an hour of
+            # nominal source for three hundred identical frames is not.
+            plan = {**plan, "count": FILMSTRIP_MIN_CELLS,
+                    "interval": duration / FILMSTRIP_MIN_CELLS}
+            rows = 1
+            self._run(
+                [
+                    "-loop", "1", "-framerate", str(plan["count"]), "-t", "1",
+                    "-i", str(source),
+                    "-vf", (
+                        f"scale={plan['cell_width']}:{plan['cell_height']},"
+                        f"tile={plan['columns']}x1:padding=0"
+                    ),
+                    "-frames:v", "1",
+                    "-q:v", "4",
+                ],
+                output=self.paths.strip,
+            )
+        else:
+            rows = max(1, -(-plan["count"] // plan["columns"]))
+            self._run(
+                [
+                    "-i", str(source),
+                    "-vf", (
+                        f"fps=1/{plan['interval']:.6f},"
+                        f"scale={plan['cell_width']}:{plan['cell_height']},"
+                        f"tile={plan['columns']}x{rows}:padding=0"
+                    ),
+                    "-frames:v", "1",
+                    "-q:v", "4",
+                ],
+                output=self.paths.strip,
+            )
 
         if self._cancelled or not self.paths.strip.exists():
             return
@@ -370,6 +462,19 @@ class _IngestJob(QRunnable):
     # -- QRunnable -------------------------------------------------------------
 
     def run(self) -> None:
+        try:
+            self._work()
+        except RuntimeError:
+            # The window closed while this was running and took the signals
+            # with it. There is nobody left to tell.
+            return
+        finally:
+            try:
+                self.signals.finished.emit(self.info.media_id)
+            except RuntimeError:
+                pass
+
+    def _work(self) -> None:
         media_id = self.info.media_id
         self.signals.status.emit(media_id, Status.WORKING.value)
         try:
@@ -431,8 +536,13 @@ class ProxyManager(QObject):
         self._signals.strip_ready.connect(self.strip_ready)
         self._signals.failed.connect(self.failed)
         self._signals.progress.connect(self.progress)
+        self._signals.finished.connect(self._forget)
 
         self._jobs: dict[str, _IngestJob] = {}
+        # Whether each proxy has been opened and found playable, by the file's
+        # own modification time so a regenerated one is checked afresh.
+        self._verified: dict[str, tuple[int, bool]] = {}
+        _sweep_abandoned(cache_root())
 
     # -- queries ---------------------------------------------------------------
 
@@ -459,7 +569,20 @@ class ProxyManager(QObject):
         is playable the instant it is imported rather than after a wait.
         """
         proxy = CachePaths.for_id(info.media_id).proxy
-        return proxy if proxy.exists() else info.path
+        return proxy if self._proxy_ok(info.media_id, proxy) else info.path
+
+    def _proxy_ok(self, media_id: str, proxy: Path) -> bool:
+        """The proxy exists and plays. Checked once per file, then remembered:
+        this is asked for every clip each time the timeline is flattened."""
+        try:
+            stamp = proxy.stat().st_mtime_ns
+        except OSError:
+            return False
+        known = self._verified.get(media_id)
+        if known is None or known[0] != stamp:
+            known = (stamp, proxy_is_usable(proxy))
+            self._verified[media_id] = known
+        return known[1]
 
     def thumb_for(self, media_id: str) -> Path | None:
         path = CachePaths.for_id(media_id).thumb
@@ -486,12 +609,18 @@ class ProxyManager(QObject):
             return
         job = _IngestJob(info, self._signals)
         self._jobs[info.media_id] = job
-        self._signals.status.connect(lambda mid, _s, i=info.media_id: self._forget(mid, i))
         self._pool.start(job)
 
-    def _forget(self, media_id: str, expected: str) -> None:
-        if media_id == expected:
-            self._jobs.pop(media_id, None)
+    def _forget(self, media_id: str) -> None:
+        """A job has stopped; its media may be requested again.
+
+        On the job's own `finished`, and only then. This used to hang off the
+        status signal, whose first emission is "working" — so a job was
+        forgotten the instant it began, the guard in `request` never held, and
+        importing a file a second time while it was still being processed ran
+        two encoders into the same output.
+        """
+        self._jobs.pop(media_id, None)
 
     def shutdown(self) -> None:
         """Stop everything. Called on quit so ffmpeg children do not outlive us."""

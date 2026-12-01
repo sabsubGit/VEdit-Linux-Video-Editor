@@ -26,12 +26,33 @@ from vedit.timeline.framing import (
     interpolate,
     region_framing,
 )
+from vedit.timeline.placement import CENTRED, Placement
 from vedit.timeline.titles import Title
 
 TrackKind = Literal["video", "audio"]
 
 # Beyond this range playback stops being useful and the decoder spends all its
 # time seeking; the UI offers a much narrower set of presets than this.
+# The shapes a fade can take, by how far its line is bent: the exponent the
+# straight ramp is raised to, and the name ffmpeg's `afade` gives that curve.
+# Five rather than a free amount, because these are exactly the five power
+# curves `afade` has — so the sound in the export follows the same curve the
+# preview played, to the sample, instead of an approximation of it.
+# Below zero the fade does most of its work early; above zero, late.
+FADE_SHAPES: dict[int, tuple[float, str]] = {
+    -2: (1 / 3, "cbr"),
+    -1: (1 / 2, "squ"),
+    0: (1.0, "tri"),
+    1: (2.0, "qua"),
+    2: (3.0, "cub"),
+}
+
+
+def fade_power(shape: int) -> float:
+    """The exponent for a fade shape; a straight line for one it does not know."""
+    return FADE_SHAPES.get(shape, FADE_SHAPES[0])[0]
+
+
 MIN_SPEED = 0.1
 MAX_SPEED = 10.0
 
@@ -78,6 +99,9 @@ class Clip:
     gain_db: float = 0.0   # clip trim, applied before the track fader
     fade_in: int = 0       # timeline frames from tl_start
     fade_out: int = 0      # timeline frames ending at tl_end
+    # How each fade's line is bent; a key of `FADE_SHAPES`, zero for straight.
+    fade_in_shape: int = 0
+    fade_out_shape: int = 0
     # Picture only. `framing` is which part of the project frame the picture
     # fills; rotation and flip are applied before it, because turning a clip
     # upright changes the shape the framing is choosing from. See
@@ -111,6 +135,10 @@ class Clip:
     # punch-in *on top of* whatever the shot was already doing. See
     # `framing.Region`.
     zoom: Region | None = None
+    # A still image. It is laid over the lanes beneath it rather than replacing
+    # them — see `placement.py` — and `place` says how big and where.
+    still: bool = False
+    place: Placement = CENTRED
 
     def __post_init__(self) -> None:
         if self.title is not None and self.kind != "video":
@@ -138,6 +166,12 @@ class Clip:
                 f"clip {self.name or self.clip_id}: gain {self.gain_db} dB is outside "
                 f"{MIN_GAIN_DB} to {MAX_GAIN_DB}"
             )
+        for shape in (self.fade_in_shape, self.fade_out_shape):
+            if shape not in FADE_SHAPES:
+                raise TimelineError(
+                    f"clip {self.name or self.clip_id}: fade shape {shape} is not "
+                    f"one of {', '.join(str(key) for key in FADE_SHAPES)}"
+                )
         if self.rotation not in ROTATIONS:
             raise TimelineError(
                 f"clip {self.name or self.clip_id}: rotation {self.rotation}° is not "
@@ -239,6 +273,42 @@ class Clip:
         span = self.duration
         self.fade_in = max(0, min(self.fade_in, span))
         self.fade_out = max(0, min(self.fade_out, span - self.fade_in))
+
+    def fade_level_at(self, frame: int) -> float:
+        """How much of this clip shows through its fades at a timeline frame.
+
+        1.0 away from both ends, falling to 0.0 at the very first frame of a
+        fade in and just short of it on the last frame of a fade out. The same
+        arithmetic as the audio fade's — distance in over the fade in, distance
+        left over the fade out, take the lower — and the same as ffmpeg's `fade`
+        filter, frame for frame, which is what lets the viewer and the export
+        agree about how dark a frame is.
+        """
+        into = frame - self.tl_start
+        left = self.duration - into
+        level = 1.0
+        if self.fade_in > 0:
+            ramp = max(0.0, min(1.0, into / self.fade_in))
+            level = min(level, ramp ** fade_power(self.fade_in_shape))
+        if self.fade_out > 0:
+            ramp = max(0.0, min(1.0, left / self.fade_out))
+            level = min(level, ramp ** fade_power(self.fade_out_shape))
+        return max(0.0, min(1.0, level))
+
+    @property
+    def fades_picture(self) -> bool:
+        """Whether a fade on this clip changes what is seen: a shot goes to and
+        from black, an overlaid image to and from nothing."""
+        return self.kind == "video" and not self.is_title
+
+    @property
+    def is_overlay(self) -> bool:
+        """Whether this clip is drawn over the picture instead of being it.
+
+        Titles and still images. Neither occludes the lane below: the topmost
+        *shot* is still the picture, and these go on top of it in lane order.
+        """
+        return self.title is not None or self.still
 
     @property
     def has_fades(self) -> bool:
@@ -656,9 +726,21 @@ class Timeline:
             # picture — it is drawn over one — so it never occludes the lane
             # below it.
             found = track.clip_at(frame)
-            if found is not None and found.enabled and not found.is_title:
+            if found is not None and found.enabled and not found.is_overlay:
                 winner = found
         return winner
+
+    def stills_at(self, frame: int) -> list[Clip]:
+        """Every still image covering a frame, lowest lane first — the order
+        they are drawn in, so one on V3 lands on top of one on V2."""
+        found: list[Clip] = []
+        for track in self.video_tracks:
+            if track.muted:
+                continue
+            clip = track.clip_at(frame)
+            if clip is not None and clip.enabled and clip.still:
+                found.append(clip)
+        return found
 
     def titles_at(self, frame: int) -> list[Clip]:
         """Every title covering a frame, lowest lane first.

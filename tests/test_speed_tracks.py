@@ -188,14 +188,25 @@ class TestCrossLaneMoves:
         assert len(timeline.video_tracks[0].clips) == 1
         assert timeline.video_tracks[0].clips[0].tl_start == 30
 
-    def test_occupied_destination_is_refused(self, timeline):
+    def test_a_clip_at_the_drop_point_is_pushed_along(self, timeline):
+        """Dropped on another lane exactly where a clip starts, it goes in
+        front and that clip moves up to make room. This used to be refused."""
         first = clip(0, 100)
+        blocker = clip(0, 100)
+        timeline.video_tracks[0].insert(first)
+        timeline.video_tracks[1].insert(blocker)
+        assert ops.move_clips(timeline, [first], 0, target_track=timeline.video_tracks[1]) == 100
+        assert not timeline.video_tracks[0].clips
+        assert [c.tl_start for c in timeline.video_tracks[1].clips] == [0, 100]
+        assert timeline.video_tracks[1].clips[0] is first
+
+    def test_a_clip_already_under_the_drop_point_is_still_in_the_way(self, timeline):
+        first = clip(50, 100)
         blocker = clip(0, 100)
         timeline.video_tracks[0].insert(first)
         timeline.video_tracks[1].insert(blocker)
         with pytest.raises(TimelineError, match="in the way"):
             ops.move_clips(timeline, [first], 0, target_track=timeline.video_tracks[1])
-        assert len(timeline.video_tracks[0].clips) == 1, "rolled back"
 
     def test_locked_destination_is_refused(self, timeline):
         c = clip(0, 100)

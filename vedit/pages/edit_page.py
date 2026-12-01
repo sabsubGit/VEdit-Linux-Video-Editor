@@ -189,7 +189,11 @@ class EditPage(QWidget):
         # engines would mean two decoder threads and two audio devices fighting
         # over one timeline.
         self.engine = engine
-        self.timeline_panel = TimelinePanel(project, self)
+        # Handles on both kinds of clip here: this is the page people cut on,
+        # and sending them to the Audio page to fade a sound out was a detour.
+        self.timeline_panel = TimelinePanel(
+            project, self, picture_fades=True, fade_handles=True
+        )
         self.transport = TransportBar(project, self.engine, self)
 
         self.timeline_panel.status_message.connect(self.status_message)
@@ -219,11 +223,19 @@ class EditPage(QWidget):
         self.reframe.zoomed.connect(self._zoom_region)
         self.reframe.title_moved.connect(self._title_moved)
         self.reframe.title_committed.connect(self._title_committed)
+        self.reframe.still_moved.connect(self._still_moved)
+        self.reframe.still_committed.connect(self._still_committed)
+        self.reframe.still_picked.connect(
+            lambda clip: project.set_selection([clip.clip_id])
+        )
+        # Which image shows its grips follows the selection.
+        project.selection_changed.connect(self._sync_stills)
         project.playhead_changed.connect(lambda *_: self._sync_reframe())
         project.timeline_changed.connect(self._sync_reframe)
         # The timeline is not the only thing that moves the words: so does the
         # viewer changing size.
         self.reframe.picture_moved.connect(self._sync_titles)
+        self.reframe.picture_moved.connect(self._sync_stills)
 
         # The engine drives the playhead while playing; the canvas drives it
         # while scrubbing. Both routes end at project.set_playhead.
@@ -310,7 +322,7 @@ class EditPage(QWidget):
         """
         clip = None
         for candidate in self.project.selected_clips():
-            if candidate.kind == "video" and not candidate.is_title:
+            if candidate.kind == "video" and not candidate.is_overlay:
                 clip = candidate
                 break
         if clip is None:
@@ -392,8 +404,34 @@ class EditPage(QWidget):
         rects = self.surface.title_rects([c.title for c in clips])
         self.reframe.set_titles(list(zip(clips, rects)))
 
+    def _still_moved(self, clip, place) -> None:
+        """Live during the drag: the image follows the mouse with the model
+        untouched, the way a title does."""
+        self.engine.preview_still(clip.clip_id, place)
+
+    def _still_committed(self, clip, place) -> None:
+        self.engine.preview_still(None)
+        if place != clip.place:
+            resized = place.scale != clip.place.scale
+            self._run("Resize image" if resized else "Move image",
+                      ops.set_placement, [clip], place)
+        self._sync_stills()
+
+    def _sync_stills(self) -> None:
+        """Tell the overlay where the images are, so they can be grabbed."""
+        selected = set(self.project.selected_ids)
+        found = []
+        for clip in self.project.timeline.stills_at(self.project.playhead):
+            info = self.project.media_for(clip.media_id)
+            if info is None or info.video is None:
+                continue
+            rect = self.surface.still_rect(info.video.display_size, clip.place)
+            found.append((clip, rect, clip.clip_id in selected))
+        self.reframe.set_stills(found)
+
     def _sync_reframe(self, *_) -> None:
         self._sync_titles()
+        self._sync_stills()
         clip = self._reframe_clip()
         if clip is None:
             self.reframe.set_target(None)

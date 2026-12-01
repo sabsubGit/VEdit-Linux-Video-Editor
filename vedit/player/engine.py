@@ -18,11 +18,12 @@ way round — see `set_surface`.
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QImageReader
 
 from vedit.core.project import Project
 from vedit.player.audio import AudioStreamer
 from vedit.player.clock import MasterClock
-from vedit.player.decoder import VideoDecoder
+from vedit.player.decoder import STILL_MAX_EDGE, VideoDecoder
 from vedit.player.segments import (
     audio_playlists,
     build_dissolve_playlist,
@@ -30,6 +31,7 @@ from vedit.player.segments import (
 )
 from vedit.player.surface import VideoSurface
 from vedit.timeline.framing import IDENTITY, Framing
+from vedit.timeline.placement import Placement
 
 
 class PlaybackEngine(QObject):
@@ -66,6 +68,12 @@ class PlaybackEngine(QObject):
         # playback, in frames per second; None shows every project frame. Sound,
         # the clock and the export are untouched — this only thins what is drawn.
         self._preview_fps: float | None = None
+        # Still images, decoded once and kept: they are drawn over the picture
+        # by the surface, not decoded frame by frame like a shot.
+        self._still_images: dict[str, QImage] = {}
+        # A placement being dragged in the viewer, not yet on the model:
+        # clip id and where it has been dragged to.
+        self._still_preview: tuple[str, Placement] | None = None
         self._position = 0
         # Set while a reframe drag is in flight; see `preview_picture`.
         self._preview_picture: Framing | None = None
@@ -93,6 +101,7 @@ class PlaybackEngine(QObject):
 
         project.format_changed.connect(self._on_format_changed)
         project.media_relinked.connect(self._on_media_relinked)
+        project.proxies.proxy_ready.connect(self._on_proxy_ready)
         project.timeline_changed.connect(self.invalidate)
         project.playhead_changed.connect(self._on_playhead)
 
@@ -129,7 +138,42 @@ class PlaybackEngine(QObject):
             self.surface.set_frame_size(timeline.width, timeline.height)
         self.invalidate()
 
+    def _on_proxy_ready(self, media_id: str, _path: str) -> None:
+        """A clip's proxy has just been made: start reading it.
+
+        A clip dropped in before its proxy exists plays from the original file,
+        which is right — it is watchable at once instead of after a wait. But
+        the playlist names that file, and nothing used to rebuild it when the
+        proxy landed, so the viewer went on decoding full-resolution footage
+        until some unrelated edit happened to refresh it.
+
+        Only the picture is switched here. The decoders are handed a new
+        playlist at the frame they are on, which costs one re-seek and is
+        invisible parked or playing. The sound is left alone: restarting the
+        audio device mid-playback is an audible gap, and it comes from the same
+        recording either way. Marking the engine stale means the next seek or
+        play picks the proxy up for sound as well.
+        """
+        timeline = self.project.timeline
+        if not any(clip.media_id == media_id for clip in timeline.all_clips()):
+            return
+        self._stale = True
+        pool, proxies = self.project.pool, self.project.proxies
+        self._video_playlist = build_video_playlist(timeline, pool, proxies)
+        self.video.set_playlist(self._video_playlist, self._position)
+        self.dissolve.set_playlist(
+            build_dissolve_playlist(timeline, pool, proxies), self._position
+        )
+        self._shown_frame = None
+        self._under_frame = None
+
+    def forget_stills(self) -> None:
+        """Drop the decoded images; a relinked or reopened project may have
+        different files behind the same clips."""
+        self._still_images.clear()
+
     def _on_media_relinked(self) -> None:
+        self.forget_stills()
         """Show the frame that has just become available, rather than leaving
         the viewer black until the playhead next moves."""
         self._stale = True
@@ -455,7 +499,9 @@ class PlaybackEngine(QObject):
         self.surface.set_titles(
             [clip.title for clip in timeline.titles_at(frame)]
         )
+        self.surface.set_stills(self.still_layers(frame))
         clip = timeline.video_clip_at(frame)
+        self.surface.set_fade(1.0 if clip is None else clip.fade_level_at(frame))
         if clip is None:
             self.surface.set_picture(IDENTITY)
         else:
@@ -465,6 +511,55 @@ class PlaybackEngine(QObject):
             self.surface.set_picture(
                 clip.framing_at(frame), clip.rotation, clip.flipped
             )
+
+    # -- still images -------------------------------------------------------------
+
+    def still_image(self, media_id: str) -> QImage:
+        """A still's picture, ready to draw, with its transparency kept.
+
+        Read once and remembered. A photograph is far bigger than any viewer,
+        so it is brought down to a sensible size here rather than rescaled on
+        every repaint; the export reads the original.
+        """
+        image = self._still_images.get(media_id)
+        if image is not None:
+            return image
+        info = self.project.media_for(media_id)
+        image = QImage()
+        if info is not None:
+            reader = QImageReader(str(info.path))
+            reader.setAutoTransform(True)    # a phone's sideways portrait
+            image = reader.read()
+            if not image.isNull():
+                if max(image.width(), image.height()) > STILL_MAX_EDGE:
+                    image = image.scaled(
+                        STILL_MAX_EDGE, STILL_MAX_EDGE,
+                        Qt.KeepAspectRatio, Qt.SmoothTransformation,
+                    )
+                image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        self._still_images[media_id] = image
+        return image
+
+    def still_layers(self, frame: int) -> list[tuple]:
+        """What the surface draws over the picture at `frame`: each still image
+        there with its placement and how far through its fade it is."""
+        layers = []
+        for clip in self.project.timeline.stills_at(frame):
+            image = self.still_image(clip.media_id)
+            if image.isNull():
+                continue
+            place = clip.place
+            if self._still_preview is not None and self._still_preview[0] == clip.clip_id:
+                place = self._still_preview[1]
+            layers.append((image, place, clip.fade_level_at(frame)))
+        return layers
+
+    def preview_still(self, clip_id: str | None, place: Placement | None = None) -> None:
+        """Show an image somewhere it is being dragged to, before it is put
+        there. `None` hands it back to the timeline."""
+        self._still_preview = None if clip_id is None or place is None else (clip_id, place)
+        if self.surface is not None:
+            self.surface.set_stills(self.still_layers(self._shown_frame or self._position))
 
     def preview_picture(
         self, framing: Framing | None, rotation: int = 0, flipped: bool = False

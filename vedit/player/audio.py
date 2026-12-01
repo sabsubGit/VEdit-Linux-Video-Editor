@@ -53,6 +53,50 @@ TARGET_BUFFER_SECONDS = 0.6         # how far ahead the decoder works
 # how long the clip is.
 REVERSE_SPAN_SECONDS = 0.5
 REVERSE_BLOCK = 4096                # sample-frames handed out at a time
+# How far before the wanted point a decode starts, with the result thrown away.
+# A lossy decoder's first frame after a seek is built without the frame before
+# it and comes out wrong, and a resampler starts with an empty filter; both are
+# heard as a tick. Starting early gives them real audio to settle on first.
+PREROLL_SECONDS = 0.12
+
+
+class _Retimer:
+    """Plays a stream of audio faster or slower, one block at a time.
+
+    The position being read from, and the last sample of the previous block,
+    are carried from one block to the next. Without that every block starts
+    again from its own first sample: at 1.5x the waveform jumps at each block
+    edge, thirty-odd times a second, which is heard as a rattle. Whole-number
+    speeds happened to land on a sample each time and so hid it.
+
+    Linear interpolation between neighbouring samples; pitch rises and falls
+    with speed, as it does in the export.
+    """
+
+    def __init__(self, speed: float) -> None:
+        self.speed = float(speed)
+        self._tail = np.zeros((0, CHANNELS), dtype=np.float32)
+        self._phase = 0.0       # where the next output falls, in frames past the tail
+
+    def process(self, data: np.ndarray) -> np.ndarray:
+        """Interleaved float32 in, interleaved float32 out."""
+        frames = data.reshape(-1, CHANNELS)
+        stream = np.concatenate([self._tail, frames]) if self._tail.size else frames
+        last = len(stream) - 1
+        if last < 1 or self._phase >= last:
+            # Not enough to interpolate across yet; keep it all for next time.
+            self._tail = stream
+            return np.zeros(0, dtype=np.float32)
+
+        count = int(np.ceil((last - self._phase) / self.speed))
+        positions = self._phase + np.arange(count, dtype=np.float64) * self.speed
+        index = np.minimum(positions.astype(np.int64), last - 1)
+        blend = (positions - index).astype(np.float32)[:, None]
+        out = stream[index] * (1.0 - blend) + stream[index + 1] * blend
+
+        self._phase = self._phase + count * self.speed - last
+        self._tail = stream[last:]
+        return out.astype(np.float32).reshape(-1)
 
 
 def envelope(
@@ -63,6 +107,8 @@ def envelope(
     fade_in: int,
     fade_out: int,
     gain: float,
+    fade_in_power: float = 1.0,
+    fade_out_power: float = 1.0,
 ) -> np.ndarray:
     """The gain curve for `count` sample-frames starting `offset` into a segment.
 
@@ -71,8 +117,10 @@ def envelope(
     two-second fade is spread across forty of them, and a curve derived from the
     position within a block would restart the ramp forty times.
 
-    Linear ramps, matching the `curve=tri` default of ffmpeg's `afade` — the
+    Each ramp is linear raised to a power, which is exactly what ffmpeg's
+    `afade` does for its `tri`, `squ`, `cbr`, `qua` and `cub` curves — the
     preview and the export have to agree on the shape, not only the length.
+    See `timeline.model.FADE_SHAPES`.
 
     A module-level function rather than a method so it can be tested with no
     file, no device and no thread.
@@ -82,11 +130,18 @@ def envelope(
 
     index = np.arange(offset, offset + count, dtype=np.float32)
     curve = np.ones(count, dtype=np.float32)
-    if fade_in > 0:
-        np.minimum(curve, index / float(fade_in), out=curve)
-    if fade_out > 0:
-        np.minimum(curve, (float(length) - index) / float(fade_out), out=curve)
-    np.clip(curve, 0.0, 1.0, out=curve)
+    for ramp, power in (
+        (index / float(fade_in) if fade_in > 0 else None, fade_in_power),
+        ((float(length) - index) / float(fade_out) if fade_out > 0 else None, fade_out_power),
+    ):
+        if ramp is None:
+            continue
+        np.clip(ramp, 0.0, 1.0, out=ramp)
+        if power != 1.0:
+            # After the clip, never before: a negative base to a fractional
+            # power is not a number, and one NaN in a block is silence.
+            np.power(ramp, np.float32(power), out=ramp)
+        np.minimum(curve, ramp, out=curve)
     return curve * np.float32(gain)
 
 
@@ -210,6 +265,14 @@ class _LaneReader:
         self._stream = None
         self._seek_target = 0.0
         self._sample_pos = self.samples_at(start_frame)
+        # Audio decoded past the end of the segment it was decoded for. If the
+        # next segment carries straight on in the same file — a cut in the
+        # middle of a take — this is its opening, already in hand.
+        self._carry = np.zeros(0, dtype=np.float32)
+        self._retimer: _Retimer | None = None
+        # Where in the timeline, in samples, the open file was started from;
+        # with `_seek_target` it says where in the source the reader now is.
+        self._opened_at = 0
         # Reversed segments only: audio already decoded and flipped, waiting to
         # be handed out, and how far down the source the flip has got to.
         self._reversed_pending = np.zeros(0, dtype=np.float32)
@@ -228,8 +291,18 @@ class _LaneReader:
 
     @property
     def position(self) -> int:
-        """Timeline frame this lane has produced audio up to."""
-        return int(self.elapsed_seconds * float(self.timebase.fps))
+        """Timeline frame this lane has produced audio up to.
+
+        In whole numbers, and half a sample generous. `samples_at` rounds, so
+        the sample count for "exactly frame N" can sit a fraction of a sample
+        below N frames' worth; flooring that in floating point said N-1, the
+        reader went back to a segment it had already finished, found nothing
+        left in it, and padded the block out with silence — a click at the cut.
+        """
+        fps = self.timebase.fps
+        return ((2 * self._sample_pos + 1) * fps.numerator) // (
+            2 * SAMPLE_RATE * fps.denominator
+        )
 
     @property
     def finished(self) -> bool:
@@ -245,6 +318,8 @@ class _LaneReader:
         self._frames = None
         self._segment = None
         self._reversed_pending = np.zeros(0, dtype=np.float32)
+        self._carry = np.zeros(0, dtype=np.float32)
+        self._retimer = None
 
     # -- reading ---------------------------------------------------------------
 
@@ -285,7 +360,12 @@ class _LaneReader:
                 return True
 
             if self._segment is None or self._segment is not segment:
-                if not self._open(segment):
+                if self._carries_on(segment):
+                    # The same file, carrying straight on: a cut in the middle
+                    # of a take. Nothing is reopened, so there is nothing to
+                    # hear — the decoder never knew there was a cut.
+                    self._segment = segment
+                elif not self._open(segment):
                     self._silence_to(segment.tl_end)
                     return True
 
@@ -315,6 +395,30 @@ class _LaneReader:
         travelled = into_segment * segment.speed
         return source_start - travelled if segment.reversed else source_start + travelled
 
+    def _carries_on(self, segment: Segment) -> bool:
+        """Whether `segment` continues the open file exactly where it has got to.
+
+        Measured against where the reader actually is in the source rather than
+        where the previous segment was supposed to end, so being lenient here
+        cannot add up: however many cuts there are, the sound is never more
+        than this tolerance from where the model puts it. A real jump is at
+        least a whole frame and always reopens.
+        """
+        previous = self._segment
+        if (
+            previous is None
+            or self._container is None
+            or previous.reversed
+            or segment.reversed
+            or segment.path != previous.path
+            or segment.speed != previous.speed
+        ):
+            return False
+        played = (self._sample_pos - self._opened_at) / SAMPLE_RATE
+        reader_at = self._seek_target + played * previous.speed
+        wanted = self._source_seconds_now(segment)
+        return abs(wanted - reader_at) <= 0.75 * float(self.timebase.frame_duration())
+
     def _open(self, segment: Segment) -> bool:
         self.close()
         try:
@@ -327,8 +431,11 @@ class _LaneReader:
 
         stream = container.streams.audio[0]
         seconds = self._source_seconds_now(segment)
+        # Early, for the pre-roll; everything before `seconds` is decoded and
+        # then discarded. See PREROLL_SECONDS.
+        warm_from = max(0.0, seconds - PREROLL_SECONDS)
         try:
-            container.seek(int(seconds / float(stream.time_base)), stream=stream, backward=True)
+            container.seek(int(warm_from / float(stream.time_base)), stream=stream, backward=True)
         except (av.error.FFmpegError, OSError):
             container.close()
             return False
@@ -339,6 +446,9 @@ class _LaneReader:
         self._frames = container.decode(stream)
         self._resampler = av.AudioResampler(format="s16", layout="stereo", rate=SAMPLE_RATE)
         self._seek_target = seconds
+        self._opened_at = self._sample_pos
+        self._carry = np.zeros(0, dtype=np.float32)
+        self._retimer = _Retimer(segment.speed) if segment.speed != 1.0 else None
         if segment.reversed:
             self._reversed_pending = np.zeros(0, dtype=np.float32)
             # Playing backwards, "where we are now" is the *top* of the span
@@ -351,7 +461,41 @@ class _LaneReader:
         if segment.reversed:
             return self._next_block_reversed(segment)
 
-        end_seconds = segment.source_seconds(segment.tl_end, self.timebase)
+        # The segment ends at a sample count, not at a source time. Counting is
+        # exact; converting an end time to a block offset rounds, and a segment
+        # that comes up a sample short has it made up with silence.
+        remaining = self.samples_at(segment.tl_end) - self._sample_pos
+        if remaining <= 0:
+            return None
+
+        while True:
+            if self._carry.size:
+                data, self._carry = self._carry, np.zeros(0, dtype=np.float32)
+            else:
+                decoded = self._decode_more()
+                if decoded is None:
+                    return None
+                data = self._retimer.process(decoded) if self._retimer else decoded
+                if data.size == 0:
+                    continue
+
+            produced = data.size // CHANNELS
+            if produced > remaining:
+                # More than this segment has room for. The rest is real audio
+                # from just past the cut, and if the next segment carries on
+                # from here it is exactly what that segment starts with.
+                self._carry = data[remaining * CHANNELS :]
+                data = data[: remaining * CHANNELS]
+                produced = remaining
+            data = self._shape(data, segment, produced)
+
+            # Count exactly what was produced. Anything else drifts.
+            self._sample_pos += produced
+            return data
+
+    def _decode_more(self) -> np.ndarray | None:
+        """The next stretch of the open file as float32 stereo at the output
+        rate, starting from `_seek_target`. None when the file runs out."""
         while True:
             try:
                 frame = next(self._frames)
@@ -360,33 +504,21 @@ class _LaneReader:
 
             frame_seconds = float((frame.pts or 0) * self._stream.time_base)
             length = float(frame.samples) / float(frame.rate or SAMPLE_RATE)
-            if frame_seconds + length <= self._seek_target:
-                continue  # still before the in-point after a keyframe seek
-            if frame_seconds >= end_seconds:
-                return None
-
+            # Resampled before it is decided whether any of it is wanted: the
+            # frames ahead of the in-point are the pre-roll, and the resampler
+            # has to hear them for its filter to be settled when it matters.
             resampled = self._resampler.resample(frame)
-            if not resampled:
+            if frame_seconds + length <= self._seek_target or not resampled:
                 continue
 
             pieces = [self._flatten(r.to_ndarray()) for r in resampled]
             data = np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
-            data = self._trim(data, frame_seconds, self._seek_target, end_seconds)
+            data = self._trim(data, frame_seconds, self._seek_target, float("inf"))
             if data.size == 0:
                 continue
-
             # Into float before anything is scaled: from here to the final cast
             # there is no int16 to wrap around.
-            data = data.astype(np.float32)
-            if segment.speed != 1.0:
-                data = self._retime(data, segment.speed)
-
-            produced = data.size // CHANNELS
-            data = self._shape(data, segment, produced)
-
-            # Count exactly what was produced. Anything else drifts.
-            self._sample_pos += produced
-            return data
+            return data.astype(np.float32)
 
     # -- reverse ---------------------------------------------------------------
 
@@ -440,37 +572,46 @@ class _LaneReader:
         return data.reshape(-1, CHANNELS)[::-1].reshape(-1)
 
     def _decode_span(self, start: float, end: float) -> np.ndarray | None:
-        """Forward-decode `[start, end)` source seconds as float32 stereo."""
+        """Forward-decode `[start, end)` source seconds as float32 stereo.
+
+        Decoded from a little before `start`, through a resampler of its own,
+        and cut to the span by counting samples from the first one decoded. The
+        early start is what keeps a tick out of every join; see PREROLL_SECONDS.
+        """
         if self._container is None or self._stream is None:
             return None
+        warm_from = max(0.0, start - PREROLL_SECONDS)
         try:
             self._container.seek(
-                int(start / float(self._stream.time_base)), stream=self._stream, backward=True
+                int(warm_from / float(self._stream.time_base)), stream=self._stream, backward=True
             )
         except (av.error.FFmpegError, OSError):
             return None
         self._frames = self._container.decode(self._stream)
+        resampler = av.AudioResampler(format="s16", layout="stereo", rate=SAMPLE_RATE)
 
         pieces: list[np.ndarray] = []
+        first_seconds: float | None = None
+        have = 0
         for frame in self._frames:
             frame_seconds = float((frame.pts or 0) * self._stream.time_base)
+            if first_seconds is None:
+                first_seconds = frame_seconds
             if frame_seconds >= end:
                 break
-            length = float(frame.samples) / float(frame.rate or SAMPLE_RATE)
-            if frame_seconds + length <= start:
-                continue
+            for chunk in resampler.resample(frame) or ():
+                block = self._flatten(chunk.to_ndarray())
+                pieces.append(block)
+                have += block.size // CHANNELS
 
-            resampled = self._resampler.resample(frame)
-            if not resampled:
-                continue
-            block = np.concatenate([self._flatten(r.to_ndarray()) for r in resampled])
-            block = self._trim(block, frame_seconds, start, end)
-            if block.size:
-                pieces.append(block.astype(np.float32))
-
-        if not pieces:
+        if not pieces or first_seconds is None:
             return None
-        return np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
+        whole = np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
+        lead = max(0, int(round((start - first_seconds) * SAMPLE_RATE)))
+        tail = min(have, int(round((end - first_seconds) * SAMPLE_RATE)))
+        if tail <= lead:
+            return None
+        return whole[lead * CHANNELS : tail * CHANNELS].astype(np.float32)
 
     def _shape(self, data: np.ndarray, segment: Segment, produced: int) -> np.ndarray:
         """Apply the clip's own gain and fades to a decoded block.
@@ -494,6 +635,8 @@ class _LaneReader:
                 - self.samples_at(segment.tl_end - segment.fade_out)
             ),
             gain=segment.gain,
+            fade_in_power=segment.fade_in_power,
+            fade_out_power=segment.fade_out_power,
         )
         return (data.reshape(-1, CHANNELS) * curve[:, None]).reshape(-1)
 
@@ -512,7 +655,10 @@ class _LaneReader:
         if total == 0:
             return data[:0]
         lead = min(int(max(0.0, start - frame_seconds) * SAMPLE_RATE), total)
-        tail = min(int(max(0.0, end - frame_seconds) * SAMPLE_RATE), total)
+        # An open end (infinity) keeps the whole block; it has no integer form.
+        tail = total if end == float("inf") else min(
+            int(max(0.0, end - frame_seconds) * SAMPLE_RATE), total
+        )
         if tail <= lead:
             return data[:0]
         return data[lead * CHANNELS : tail * CHANNELS]
@@ -675,6 +821,8 @@ def _signature(playlists: list[Playlist]) -> tuple:
                     segment.gain,
                     segment.fade_in,
                     segment.fade_out,
+                    segment.fade_in_power,
+                    segment.fade_out_power,
                 )
                 for segment in playlist.segments
             ),

@@ -271,9 +271,10 @@ class TestCanvasLevels:
         for db in (-40.0, -6.0, 0.0, 8.0):
             assert canvas._gain_db_at(canvas._gain_y(db, rect), rect) == pytest.approx(db, abs=0.5)
 
-    def test_short_lanes_do_not_offer_fade_handles(self, project):
-        """The Edit page's 56 px lanes must keep behaving exactly as they did:
-        a corner square there would swallow most of the trim target."""
+    def test_fade_handles_belong_to_the_selected_clip(self, project):
+        """Shown on the clip that was clicked and nowhere else, on the Edit
+        page's 56 px lanes as well as the Audio page's tall ones — but not on
+        lanes too short to leave room for the trim handle beneath them."""
         from PySide6.QtCore import QRectF
         from vedit.timeline.view import TimelineCanvas
 
@@ -281,11 +282,18 @@ class TestCanvasLevels:
             media_id="m1", src_in=0, src_out=200, tl_start=0, src_length=400, kind="audio",
         )
         project.timeline.audio_tracks[0].insert(clip)
-        edit = TimelineCanvas(project)
-        assert not edit._fades_grabbable(clip, QRectF(0, 0, 400, 54))
+        canvas = TimelineCanvas(project, fade_handles=True)
+        for height in (52, 112):
+            assert not canvas._fades_grabbable(clip, QRectF(0, 0, 400, height))
 
-        tall = TimelineCanvas(project, fade_handles=True)
-        assert tall._fades_grabbable(clip, QRectF(0, 0, 400, 112))
+        project.set_selection([clip.clip_id])
+        for height in (52, 112):
+            assert canvas._fades_grabbable(clip, QRectF(0, 0, 400, height))
+        assert not canvas._fades_grabbable(clip, QRectF(0, 0, 400, 30)), "a mini lane"
+        assert not canvas._fades_grabbable(clip, QRectF(0, 0, 30, 112)), "a sliver"
+
+        off = TimelineCanvas(project)
+        assert not off._fades_grabbable(clip, QRectF(0, 0, 400, 112))
 
     def test_a_narrow_clip_does_not_offer_fade_handles(self, canvas):
         from PySide6.QtCore import QRectF
@@ -302,6 +310,12 @@ class TestCanvasLevels:
         top, height = row
         rect = canvas.clip_rect(clip, top, height)
 
+        # Unselected, the corner is just more of the clip: no hidden grab area
+        # where someone is only trying to pick the clip up.
+        corner = canvas.hit_test(QPoint(int(rect.left()) + 12, int(rect.top()) + 4))
+        assert corner is not None and corner.zone is Zone.BODY
+
+        canvas.project.set_selection([clip.clip_id])
         corner = canvas.hit_test(QPoint(int(rect.left()) + 4, int(rect.top()) + 4))
         assert corner is not None and corner.zone is Zone.FADE_IN
 
@@ -325,6 +339,7 @@ class TestCanvasLevels:
         clip = self.clip_of(canvas)
         top, height = canvas.row_for(clip)
         rect = canvas.clip_rect(clip, top, height)
+        canvas.project.set_selection([clip.clip_id])
         # A point inside both targets: the fade square must claim it.
         hit = canvas.hit_test(QPoint(int(rect.left()) + 1, int(rect.top()) + 2))
         assert hit.zone is Zone.FADE_IN

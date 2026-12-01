@@ -43,8 +43,9 @@ from vedit.keymap import keymap
 from vedit.tools import Tool
 from vedit.core.project import Project, RelinkError
 from vedit.media.pool import MediaPool
-from vedit.timeline import framing, levels, ops, titles as titles_mod
+from vedit.timeline import framing, levels, ops, placement, titles as titles_mod
 from vedit.timeline.model import (
+    FADE_SHAPES,
     MAX_GAIN_DB,
     MIN_GAIN_DB,
     Clip,
@@ -52,6 +53,7 @@ from vedit.timeline.model import (
     TimelineError,
     Track,
     TrackKind,
+    fade_power,
 )
 from vedit.timeline.filmstrip import FilmstripCache, draw_filmstrip
 from vedit.timeline.waveform import WaveformCache, draw_waveform
@@ -75,6 +77,19 @@ CLIP_RADIUS = 7           # corner rounding on clip rectangles
 NAME_BAND_HEIGHT = 21     # solid strip at the foot of a clip holding its name
 TRIM_GRAB_PX = 7          # how close to an edge counts as grabbing it
 FADE_GRAB_PX = 13         # height of the corner square that takes a fade drag
+# A fade narrower than this has no room for a second handle between its ends.
+FADE_SHAPE_MIN_PX = 30
+FADE_SHAPE_GRAB_PX = 8
+# What each bend is called, by which end it is on. The same exponent reads
+# differently at the two ends: on the way in it delays the picture, on the way
+# out it hurries it away.
+FADE_SHAPE_NAMES = {
+    "in": {-2: "Very quick start", -1: "Quick start", 0: "Straight",
+           1: "Slow start", 2: "Very slow start"},
+    "out": {-2: "Holds, then drops fast", -1: "Holds, then drops", 0: "Straight",
+            1: "Drops early", 2: "Drops very early"},
+}
+FADE_DOT_RADIUS = 4.0     # the handle drawn at each top corner of an audio clip
 FADE_HANDLE_PX = 15       # how far in from the edge that square reaches
 GAIN_GRAB_PX = 5          # vertical tolerance on the volume line
 ZOOM_GRAB_PX = 10         # how close to a zoom region's edge counts as grabbing it
@@ -103,6 +118,9 @@ class Zone(Enum):
     OUT = auto()
     FADE_IN = auto()
     FADE_OUT = auto()
+    # The handle in the middle of a fade's line, which bends it.
+    FADE_IN_SHAPE = auto()
+    FADE_OUT_SHAPE = auto()
     GAIN = auto()
     # The zoom region's own edges, and the two corners that slope it. Four
     # handles on one band: where the punch-in starts and stops, and how long it
@@ -129,6 +147,7 @@ class Mode(Enum):
     TRIM = auto()
     ZOOM = auto()
     FADE = auto()
+    FADE_SHAPE = auto()
     GAIN = auto()
 
 
@@ -147,6 +166,7 @@ class TimelineCanvas(QWidget):
         kinds: tuple[TrackKind, ...] = ("video", "audio"),
         track_heights: dict[str, int] | None = None,
         fade_handles: bool = False,
+        picture_fades: bool = False,
         volume_lines: bool = False,
     ) -> None:
         """A canvas over some or all of the timeline's lanes.
@@ -170,6 +190,10 @@ class TimelineCanvas(QWidget):
             "audio": AUDIO_TRACK_HEIGHT,
         }
         self.fade_handles = fade_handles
+        # The same handles on video clips, where a fade is to and from black.
+        # A separate switch because the pages differ: the Audio page has no
+        # video lanes, and the Edit page's audio lanes are too short for them.
+        self.picture_fades = picture_fades
         self.volume_lines = volume_lines
 
         self.px_per_frame = 2.0
@@ -197,6 +221,7 @@ class TimelineCanvas(QWidget):
         self._level_clip: Clip | None = None      # the clip a gain or fade drag holds
         self._fade_edge: str = "in"
         self._fade_frames = 0
+        self._fade_shape = 0      # the bend being dragged to, before it commits
         self._gain_db = 0.0
         self._gain_press_db = 0.0
         self._drop_frame: int | None = None
@@ -387,20 +412,76 @@ class TimelineCanvas(QWidget):
         return levels.fraction_to_db(fraction)
 
     def _fades_grabbable(self, clip: Clip, rect: QRectF) -> bool:
-        """Whether this clip is big enough to offer fade handles.
+        """Whether this clip is showing fade handles right now.
+
+        Only a selected clip does. A handle on every corner of every clip made
+        a busy lane of dots and, worse, put a grab area where people click to
+        pick a clip up; showing them on the clip you have just clicked says
+        "these are for this one" and leaves the rest of the timeline alone.
 
         The handles live in a square at each top corner, where the trim handle
-        already runs the clip's full height. Below these sizes that square would
-        swallow most of the trim target, so they are simply not offered — which
-        is why the Edit page's short lanes keep behaving exactly as they do now
-        and only the Audio page's tall ones grow handles.
+        otherwise runs the clip's full height. Below these sizes that square
+        would swallow most of the trim target, so they are not offered — which
+        rules out the Media page's short lanes and a clip zoomed down to a
+        sliver, and nothing else.
         """
+        offered = (
+            self.fade_handles if clip.kind == "audio"
+            else self.picture_fades and clip.fades_picture
+        )
         return (
-            self.fade_handles
-            and clip.kind == "audio"
-            and rect.height() >= FADE_GRAB_PX * 4
+            offered
+            and clip.clip_id in self.project.selected_ids
+            and rect.height() >= FADE_GRAB_PX * 3
             and rect.width() >= FADE_HANDLE_PX * 3
         )
+
+    @staticmethod
+    def _content_rect(rect: QRectF) -> QRectF:
+        """The part of a clip above its name band, where fades are drawn."""
+        content = QRectF(rect)
+        content.setBottom(rect.bottom() - min(NAME_BAND_HEIGHT, max(0.0, rect.height() - 8)))
+        return content
+
+    @staticmethod
+    def _fade_point(
+        rect: QRectF, content: QRectF, edge: str, width: float, power: float, along: float
+    ) -> QPointF:
+        """A point on a fade's line, `along` of the way from silent to full.
+
+        The one description of where the line goes: the painter draws it from
+        this and the hit test finds the shape handle with it, so the handle is
+        always on the line that was drawn.
+        """
+        level = along ** power
+        x = rect.left() + along * width if edge == "in" else rect.right() - along * width
+        return QPointF(x, content.bottom() - level * (content.bottom() - content.top()))
+
+    def _shape_handle(self, clip: Clip, rect: QRectF, edge: str) -> QPointF | None:
+        """Where the bend handle sits for one end of a clip, or None if that end
+        has no fade wide enough to hold one."""
+        frames = clip.fade_in if edge == "in" else clip.fade_out
+        width = frames * self.px_per_frame
+        if width < FADE_SHAPE_MIN_PX or clip.is_overlay:
+            # An image fades in a straight line only; see `set_clip_fade_shape`.
+            return None
+        shape = clip.fade_in_shape if edge == "in" else clip.fade_out_shape
+        return self._fade_point(
+            rect, self._content_rect(rect), edge, width, fade_power(shape), 0.5
+        )
+
+    def _fade_reach(self, clip: Clip, rect: QRectF) -> tuple[float, float]:
+        """How far in from each top corner a fade can be grabbed, in pixels.
+
+        At least the corner square, and otherwise out to the handle at the end
+        of the ramp. The two never cross: each is held to its own half.
+        """
+        half = rect.width() / 2
+        reach = []
+        for frames in (clip.fade_in, clip.fade_out):
+            handle = frames * self.px_per_frame + FADE_HANDLE_PX / 2
+            reach.append(min(max(FADE_HANDLE_PX, handle), half))
+        return reach[0], reach[1]
 
     # -- the zoom region -------------------------------------------------------
 
@@ -514,11 +595,33 @@ class TimelineCanvas(QWidget):
             # modifier — the fade handle owns a small square at the top corner
             # and the trim handle keeps the rest of the edge's height, which on
             # a tall lane is the large majority of it.
+            # A zoom block's own grips win over a fade handle they sit beside:
+            # the block is the smaller target and the more specific one.
+            zoom_first = self._zoom_hit(clip, rect, pos) if clip.kind == "video" else None
+            if zoom_first is not None:
+                return Hit(track, clip, zoom_first)
+
             if self._fades_grabbable(clip, rect) and pos.y() - rect.top() <= FADE_GRAB_PX:
-                if pos.x() - rect.left() <= FADE_HANDLE_PX:
+                # The grab area reaches as far as the handle is drawn. It used
+                # to stop at the corner square, so on a clip that already had a
+                # fade the dot at the end of the ramp was the one place you
+                # could not pick it up.
+                reach_in, reach_out = self._fade_reach(clip, rect)
+                if pos.x() - rect.left() <= reach_in:
                     return Hit(track, clip, Zone.FADE_IN)
-                if rect.right() - pos.x() <= FADE_HANDLE_PX:
+                if rect.right() - pos.x() <= reach_out:
                     return Hit(track, clip, Zone.FADE_OUT)
+
+            if self._fades_grabbable(clip, rect):
+                # The bend handle, out on the line itself. Tested before the
+                # trim edge and the body because it sits on top of both.
+                for edge, zone in (("in", Zone.FADE_IN_SHAPE), ("out", Zone.FADE_OUT_SHAPE)):
+                    handle = self._shape_handle(clip, rect, edge)
+                    if handle is not None and (
+                        abs(pos.x() - handle.x()) <= FADE_SHAPE_GRAB_PX
+                        and abs(pos.y() - handle.y()) <= FADE_SHAPE_GRAB_PX
+                    ):
+                        return Hit(track, clip, zone)
 
             # Only offer trim handles when the clip is wide enough that grabbing
             # an edge cannot swallow the whole body.
@@ -989,6 +1092,9 @@ class TimelineCanvas(QWidget):
             elif self.show_filmstrips:
                 self._paint_filmstrip(painter, clip, content)
             if clip.kind == "video":
+                if clip.fades_picture:
+                    # The same wedge as on sound, over the frames it darkens.
+                    self._paint_fades(painter, clip, rect, content, fade_in, fade_out)
                 # Over the frames, so it describes what it covers.
                 self._paint_zoom(painter, clip, rect)
 
@@ -1163,7 +1269,8 @@ class TimelineCanvas(QWidget):
         grabbed — a fade set on the Audio page has to be visible on the Edit
         page, or the two views disagree about the edit.
         """
-        if fade_in <= 0 and fade_out <= 0:
+        grabbable = self._fades_grabbable(clip, rect)
+        if fade_in <= 0 and fade_out <= 0 and not grabbable:
             return
 
         shade = QColor(theme.BG_DARKEST)
@@ -1176,32 +1283,73 @@ class TimelineCanvas(QWidget):
         painter.setClipPath(body)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
-        top, bottom = content.top(), content.bottom()
+        top = content.top()
+        dragging = (
+            self._mode is Mode.FADE_SHAPE
+            and self._level_clip is not None
+            and self._level_clip.clip_id == clip.clip_id
+        )
         for frames, edge in ((fade_in, "in"), (fade_out, "out")):
-            if frames <= 0:
-                continue
-            width = frames * self.px_per_frame
-            if width < 1.0:
-                continue
+            width = max(0.0, frames * self.px_per_frame)
             if edge == "in":
                 corner, inner = rect.left(), rect.left() + width
             else:
                 corner, inner = rect.right(), rect.right() - width
+            shape = clip.fade_in_shape if edge == "in" else clip.fade_out_shape
+            if dragging and self._fade_edge == edge:
+                # Shown at the bend being dragged to, the model untouched.
+                shape = self._fade_shape
+            power = fade_power(shape)
 
-            wedge = QPainterPath()
-            wedge.moveTo(corner, top)
-            wedge.lineTo(inner, top)
-            wedge.lineTo(corner, bottom)
-            wedge.closeSubpath()
-            painter.fillPath(wedge, shade)
+            if width >= 1.0:
+                # The line as it really is, bend and all, as a run of short
+                # segments; the shaded part is everything above it.
+                steps = max(2, min(24, int(width / 4)))
+                line = [
+                    self._fade_point(rect, content, edge, width, power, step / steps)
+                    for step in range(steps + 1)
+                ]
+                wedge = QPainterPath()
+                wedge.moveTo(corner, top)
+                wedge.lineTo(inner, top)
+                for point in reversed(line):
+                    wedge.lineTo(point)
+                wedge.closeSubpath()
+                painter.fillPath(wedge, shade)
 
-            painter.setPen(pen)
-            painter.drawLine(QPointF(corner, bottom), QPointF(inner, top))
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                curve = QPainterPath()
+                curve.moveTo(line[0])
+                for point in line[1:]:
+                    curve.lineTo(point)
+                painter.drawPath(curve)
 
-            if self._fades_grabbable(clip, rect):
+            if grabbable:
+                # Always there, fade or no fade. A handle that only appears once
+                # a fade exists cannot be used to make the first one: the corner
+                # was grabbable all along and gave no sign of it.
+                inset = FADE_DOT_RADIUS + 2.0
+                x = max(inner, corner + inset) if edge == "in" else min(inner, corner - inset)
                 painter.setBrush(QBrush(theme.FADE_CURVE))
-                painter.setPen(Qt.NoPen)
-                painter.drawEllipse(QPointF(inner, top + 1.0), 3.0, 3.0)
+                painter.setPen(QPen(theme.CLIP_BORDER, 1.0))
+                painter.drawEllipse(QPointF(x, top + inset), FADE_DOT_RADIUS, FADE_DOT_RADIUS)
+
+                if width >= FADE_SHAPE_MIN_PX:
+                    # The second handle, on the middle of the line: drag it up
+                    # or down to bend the fade. A diamond, so it is not taken
+                    # for another length handle.
+                    middle = self._fade_point(rect, content, edge, width, power, 0.5)
+                    size = FADE_DOT_RADIUS + 0.5
+                    diamond = QPainterPath()
+                    diamond.moveTo(middle.x(), middle.y() - size)
+                    diamond.lineTo(middle.x() + size, middle.y())
+                    diamond.lineTo(middle.x(), middle.y() + size)
+                    diamond.lineTo(middle.x() - size, middle.y())
+                    diamond.closeSubpath()
+                    painter.setBrush(QBrush(theme.FADE_CURVE))
+                    painter.setPen(QPen(theme.CLIP_BORDER, 1.0))
+                    painter.drawPath(diamond)
 
         painter.setRenderHint(QPainter.Antialiasing, False)
         painter.restore()
@@ -1602,6 +1750,13 @@ class TimelineCanvas(QWidget):
             self._zoom_clip = hit.clip
             self._zoom_zone = hit.zone
             self._zoom_region = hit.clip.zoom
+        elif hit.zone in (Zone.FADE_IN_SHAPE, Zone.FADE_OUT_SHAPE):
+            self._mode = Mode.FADE_SHAPE
+            self._level_clip = hit.clip
+            self._fade_edge = "in" if hit.zone is Zone.FADE_IN_SHAPE else "out"
+            self._fade_shape = (
+                hit.clip.fade_in_shape if self._fade_edge == "in" else hit.clip.fade_out_shape
+            )
         elif hit.zone in (Zone.FADE_IN, Zone.FADE_OUT):
             self._mode = Mode.FADE
             self._level_clip = hit.clip
@@ -1710,6 +1865,31 @@ class TimelineCanvas(QWidget):
             self.update()
             return
 
+        if self._mode is Mode.FADE_SHAPE and self._level_clip is not None:
+            clip = self._level_clip
+            row = self.row_for(clip)
+            if row is not None:
+                rect = self.clip_rect(clip, *row)
+                content = self._content_rect(rect)
+                frames = clip.fade_in if self._fade_edge == "in" else clip.fade_out
+                width = frames * self.px_per_frame
+                # Whichever bend puts the middle of the line nearest the mouse:
+                # you drag the line to where you want it and it goes to the
+                # closest shape there is.
+                self._fade_shape = min(
+                    FADE_SHAPES,
+                    key=lambda shape: abs(
+                        self._fade_point(
+                            rect, content, self._fade_edge, width, fade_power(shape), 0.5
+                        ).y()
+                        - pos.y()
+                    ),
+                )
+                name = FADE_SHAPE_NAMES[self._fade_edge][self._fade_shape]
+                self.status_message.emit(f"Fade {self._fade_edge}: {name}")
+                self.update()
+            return
+
         if self._mode is Mode.ZOOM and self._zoom_clip is not None:
             self._drag_zoom(self.frame_of(pos.x()))
             self.update()
@@ -1813,12 +1993,14 @@ class TimelineCanvas(QWidget):
             if delta != 0 or changed_lane:
                 label = "Move clip to " + target.name if changed_lane else "Move clip"
                 try:
-                    self.project.edit(
+                    pushed = self.project.edit(
                         label,
                         lambda t: ops.move_clips(t, clips, delta, target_track=target),
                     )
                 except TimelineError as exc:
                     self.status_message.emit(str(exc))
+                else:
+                    self._say_pushed(pushed)
         elif mode is Mode.TRIM and self._trim_clip is not None:
             clip, edge, frame = self._trim_clip, self._trim_edge, self._trim_frame
             anchor = clip.tl_start if edge == "in" else clip.tl_end
@@ -1835,6 +2017,11 @@ class TimelineCanvas(QWidget):
             clip, gain = self._level_clip, self._gain_db
             if abs(gain - clip.gain_db) > 1e-6:
                 self._run("Clip gain", ops.set_clip_gain, [clip], gain)
+        elif mode is Mode.FADE_SHAPE and self._level_clip is not None:
+            clip, edge, shape = self._level_clip, self._fade_edge, self._fade_shape
+            current = clip.fade_in_shape if edge == "in" else clip.fade_out_shape
+            if shape != current:
+                self._run(f"Fade {edge} shape", ops.set_clip_fade_shape, clip, edge, shape)
         elif mode is Mode.FADE and self._level_clip is not None:
             clip, edge, frames = self._level_clip, self._fade_edge, self._fade_frames
             current = clip.fade_in if edge == "in" else clip.fade_out
@@ -1897,7 +2084,7 @@ class TimelineCanvas(QWidget):
             self.setCursor(Qt.ArrowCursor)
         elif hit.zone is Zone.BODY:
             self.setCursor(Qt.OpenHandCursor)
-        elif hit.zone is Zone.GAIN:
+        elif hit.zone in (Zone.GAIN, Zone.FADE_IN_SHAPE, Zone.FADE_OUT_SHAPE):
             self.setCursor(Qt.SizeVerCursor)
         elif hit.zone is Zone.ZOOM_RAMP_IN:
             # Along the slope it is sitting on: the ramp in climbs left to
@@ -1976,7 +2163,7 @@ class TimelineCanvas(QWidget):
         else:
             row = self.track_at(pos.y())
             if row is not None:
-                self._track_menu(row[0], global_pos, empty_area=True)
+                self.build_track_menu(row[0], at_frame=self.frame_of(pos.x())).exec(global_pos)
 
     def _clip_menu(self, clip: Clip, global_pos: QPoint) -> None:
         self.build_clip_menu(clip).exec(global_pos)
@@ -2067,7 +2254,9 @@ class TimelineCanvas(QWidget):
             menu.addAction("Locate Missing File…", lambda: self._locate_media(clip))
             menu.addSeparator()
 
-        menu.addAction(keymap.labelled("Cut at Playhead", "split"), self._razor_here)
+        menu.addAction(
+            keymap.labelled("Cut at Playhead", "split"), lambda: self._razor_here(selected)
+        )
         menu.addSeparator()
 
         speed_menu = menu.addMenu("Speed")
@@ -2112,11 +2301,16 @@ class TimelineCanvas(QWidget):
         if clip.is_title:
             menu.addSeparator()
             menu.addAction("Edit Title…", lambda: self.edit_title(clip))
+        elif clip.still:
+            self._add_fade_menu(menu, clip)
+            self._add_image_menu(menu, clip)
         elif clip.kind == "video":
             self._add_transition_menu(menu, clip)
+            self._add_fade_menu(menu, clip)
             self._add_picture_menu(menu, clip, selected)
 
         if clip.kind == "audio":
+            self._add_fade_menu(menu, clip)
             menu.addAction(
                 f"Normalise to {NORMALISE_TARGET_DB:g} dB", lambda: self._normalise(selected)
             )
@@ -2172,6 +2366,121 @@ class TimelineCanvas(QWidget):
             transitions.addAction(
                 f"Remove ({timebase.frames_to_timecode(current[1])})",
                 lambda: self._run("Remove dissolve", ops.set_dissolve, clip, 0),
+            )
+
+    IMAGE_SIZES = ((0.15, "Small (15%)"), (0.25, "25%"), (0.5, "50%"), (0.75, "75%"))
+    # Where a corner preset puts the image's edge, as a fraction of the frame
+    # in from the side: clear of the edge, where a TV would crop.
+    IMAGE_MARGIN = 0.04
+
+    def _add_image_menu(self, menu: QMenu, clip: Clip) -> None:
+        """Size and position for a still image laid over the picture.
+
+        Dragging it in the viewer does the same and more finely; this is the
+        quick way to the sizes and corners people actually want — a logo in
+        the top right, a photograph filling the frame.
+        """
+        info = self.project.media_for(clip.media_id)
+        size = info.video.display_size if info is not None and info.video else (16, 9)
+        frame = (self.timeline.width, self.timeline.height)
+
+        def put(place: placement.Placement, label: str) -> None:
+            self._run(label, ops.set_placement, [clip], place)
+
+        menu.addSeparator()
+        image = menu.addMenu("Image")
+        image.addAction("Fit Whole Image in Frame",
+                        lambda: put(placement.CENTRED, "Fit image"))
+        image.addAction(
+            "Fill Frame",
+            lambda: put(placement.Placement(scale=placement.fill_scale(size, frame)), "Fill frame"),
+        )
+        image.addSeparator()
+        for scale, label in self.IMAGE_SIZES:
+            action = image.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(abs(clip.place.scale - scale) < 1e-6)
+            action.triggered.connect(
+                lambda _=False, s=scale: put(
+                    placement.Placement(scale=s, x=clip.place.x, y=clip.place.y), "Resize image"
+                )
+            )
+        image.addSeparator()
+        for label, side_x, side_y in (
+            ("Top Left", -1, -1), ("Top Right", 1, -1), ("Centre", 0, 0),
+            ("Bottom Left", -1, 1), ("Bottom Right", 1, 1),
+        ):
+            image.addAction(
+                label,
+                lambda sx=side_x, sy=side_y: put(self._cornered(clip, size, frame, sx, sy),
+                                                 "Move image"),
+            )
+
+    def _cornered(self, clip: Clip, size, frame, side_x: int, side_y: int) -> placement.Placement:
+        """The placement that tucks an image, at its current size, into a
+        corner with a margin — or centres it, for (0, 0)."""
+        rect = placement.placed_rect(
+            placement.Placement(scale=clip.place.scale), size, frame
+        )
+        reach_x = 0.5 - self.IMAGE_MARGIN - rect.width / frame[0] / 2
+        reach_y = 0.5 - self.IMAGE_MARGIN * frame[0] / frame[1] - rect.height / frame[1] / 2
+        return placement.Placement(
+            scale=clip.place.scale,
+            x=max(-1.5, min(1.5, side_x * reach_x)),
+            y=max(-1.5, min(1.5, side_y * reach_y)),
+        )
+
+    FADE_PRESETS = ((0.5, "½ second"), (1.0, "1 second"), (2.0, "2 seconds"))
+
+    def _add_fade_menu(self, menu: QMenu, clip: Clip) -> None:
+        """Fade a shot up from black or down to it.
+
+        The handles at a clip's top corners do the same thing by dragging; this
+        is here because a menu is where people look first, and because the
+        handles only exist on lanes tall enough to hold them.
+        """
+        fps = float(self.timeline.timebase.fps) or 30.0
+        black = clip.kind == "video" and not clip.still
+        fade = menu.addMenu("Fade")
+        for edge, title, current in (
+            # A shot fades to black; sound and an overlaid image just fade.
+            ("in", "Fade In" + (" from Black" if black else ""), clip.fade_in),
+            ("out", "Fade Out" + (" to Black" if black else ""), clip.fade_out),
+        ):
+            section = fade.addMenu(title)
+            for seconds, label in self.FADE_PRESETS:
+                frames = max(1, int(round(seconds * fps)))
+                action = section.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(current == frames)
+                action.triggered.connect(
+                    lambda _=False, e=edge, f=frames: self._run(
+                        f"Fade {e}", ops.set_clip_fade, clip, e, f
+                    )
+                )
+            if current:
+                section.addSeparator()
+                shown = clip.fade_in_shape if edge == "in" else clip.fade_out_shape
+                # No shapes for an image: it fades in a straight line only.
+                for shape in ([] if clip.is_overlay else sorted(FADE_SHAPES, reverse=True)):
+                    action = section.addAction(FADE_SHAPE_NAMES[edge][shape])
+                    action.setCheckable(True)
+                    action.setChecked(shape == shown)
+                    action.triggered.connect(
+                        lambda _=False, e=edge, v=shape: self._run(
+                            f"Fade {e} shape", ops.set_clip_fade_shape, clip, e, v
+                        )
+                    )
+                section.addSeparator()
+                section.addAction(
+                    "None",
+                    lambda e=edge: self._run(f"Fade {e}", ops.set_clip_fade, clip, e, 0),
+                )
+        if clip.has_fades:
+            fade.addSeparator()
+            fade.addAction(
+                "Clear Fades",
+                lambda: self._run("Clear fades", ops.clear_clip_fades, [clip]),
             )
 
     def _add_picture_menu(self, menu: QMenu, clip: Clip, selected: list[Clip]) -> None:
@@ -2338,8 +2647,19 @@ class TimelineCanvas(QWidget):
     def _track_menu(self, track: Track, global_pos: QPoint, *, empty_area: bool = False) -> None:
         self.build_track_menu(track).exec(global_pos)
 
-    def build_track_menu(self, track: Track) -> QMenu:
+    def build_track_menu(self, track: Track, at_frame: int | None = None) -> QMenu:
+        """The menu for a lane. Raised on an empty stretch of one — `at_frame`
+        is where — it leads with closing that gap, which is what a right-click
+        on a hole is most likely asking for."""
         menu = QMenu(self)
+
+        gap = ops.gap_at(track, at_frame) if at_frame is not None else None
+        if gap is not None:
+            seconds = float(self.timeline.timebase.frames_to_seconds(gap[1] - gap[0]))
+            menu.addAction(
+                f"Close This Gap ({seconds:.2f}s)", lambda: self._close_gap(track, at_frame)
+            )
+            menu.addSeparator()
 
         if track.kind == "video":
             menu.addAction(
@@ -2398,10 +2718,39 @@ class TimelineCanvas(QWidget):
         except TimelineError as exc:
             self.status_message.emit(str(exc))
 
-    def _razor_here(self) -> None:
-        frame = self.project.playhead
-        if not self.project.edit("Razor", lambda t: ops.razor(t, frame)):
-            self.status_message.emit("Nothing to cut at the playhead")
+    def _close_gap(self, track: Track, frame: int) -> None:
+        gap = ops.gap_at(track, frame)
+        closed = self.project.edit("Close gap", lambda t: ops.close_gap(t, track, frame))
+        if not closed:
+            self.status_message.emit(
+                "No room to close that gap: a clip on another lane is in the way"
+            )
+        elif gap is not None and closed < gap[1] - gap[0]:
+            seconds = float(self.timeline.timebase.frames_to_seconds(closed))
+            self.status_message.emit(
+                f"Closed {seconds:.2f}s of the gap — a clip on another lane is in the way of the rest"
+            )
+        else:
+            self.status_message.emit("Gap closed: everything after it moved earlier")
+
+    def _say_pushed(self, frames: int) -> None:
+        """Say so when a drop moved the rest of the timeline.
+
+        Clips shifting somewhere off the right-hand edge of the view is the
+        kind of thing that has to be announced: it is what was asked for, but
+        only if you know it happened.
+        """
+        if not frames:
+            return
+        seconds = float(self.timeline.timebase.frames_to_seconds(frames))
+        self.status_message.emit(
+            f"Made room: everything after it moved {seconds:.2f}s later — Ctrl+Z to undo"
+        )
+
+    def _razor_here(self, clips=None) -> None:
+        from vedit.pages.actions import cut_at_playhead
+
+        cut_at_playhead(self.project, self.status_message.emit, clips)
 
     def _apply_speed(self, factor: float) -> None:
         clips = self.project.selected_clips()
@@ -2631,7 +2980,18 @@ class TimelineCanvas(QWidget):
         media_ids = MediaPool.ids_from_mime(mime)
         if not media_ids and mime.hasUrls():
             paths = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
-            media_ids = [info.media_id for info in self.project.import_paths(paths)]
+            # `ensure_imported`, not `import_paths`: that one returns only what
+            # it newly added, so a file already in the project — a tile from
+            # the folder browser with its tick on, dragged a second time — came
+            # back as nothing and the drop silently did nothing.
+            media_ids = []
+            for path in paths:
+                if Path(path).is_dir():
+                    media_ids += [info.media_id for info in self.project.import_paths([path])]
+                    continue
+                info = self.project.ensure_imported(path)
+                if info is not None:
+                    media_ids.append(info.media_id)
 
         row = self.track_at(event.position().toPoint().y())
         target = row[0] if row else None
@@ -2649,14 +3009,18 @@ class TimelineCanvas(QWidget):
             if adopted:
                 matched = adopted
                 frame = int(round(frame * self.project.timebase.fps / rate_before))
+            pushed: list[int] = []
             try:
                 clips = self.project.edit(
                     f"Add {info.name}",
-                    lambda t, i=info, f=frame, tr=target: ops.place_media(t, i, f, track=tr),
+                    lambda t, i=info, f=frame, tr=target, p=pushed: ops.place_media(
+                        t, i, f, track=tr, pushed=p
+                    ),
                 )
             except TimelineError as exc:
                 self.status_message.emit(str(exc))
                 break
+            self._say_pushed(pushed[0] if pushed else 0)
             # Lay multiple dropped items end to end rather than on top of each other.
             frame = max(clip.tl_end for clip in clips)
             placed += 1

@@ -1008,3 +1008,88 @@ class TestPreviewFrameRate:
         finally:
             engine.stop()
             project.shutdown()
+
+
+class TestSwitchingToTheProxy:
+    """A clip dropped in before its proxy exists plays from the original. When
+    the proxy lands the viewer has to start reading it, not carry on decoding
+    full-resolution footage until some unrelated edit refreshes the playlist."""
+
+    def test_the_picture_moves_to_the_proxy_as_soon_as_it_is_ready(
+        self, qt_app, tmp_path, monkeypatch
+    ):
+        import subprocess
+        import time
+
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        from vedit.core.project import Project
+        from vedit.player.engine import PlaybackEngine
+        from vedit.player.surface import VideoSurface
+        from vedit.timeline import ops
+
+        source = tmp_path / "big.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30",
+             "-f", "lavfi", "-i", "sine=f=440", "-t", "3", "-c:v", "libx264",
+             "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source)],
+            check=True, capture_output=True,
+        )
+        project = Project()
+        # Hold the ingest back so the clip is certainly placed before its proxy.
+        monkeypatch.setattr(project.proxies, "request", lambda info: None)
+        info = project.import_paths([source])[0]
+        project.edit("Add", lambda t: ops.append_media(t, info))
+        surface = VideoSurface()
+        engine = PlaybackEngine(project, surface)
+        try:
+            engine.seek(30)
+
+            def playing_from():
+                segment = engine._video_playlist.at(30)
+                return segment.path
+
+            assert playing_from() == source, "no proxy yet, so the original"
+            assert not engine._stale
+
+            proxy = project.proxies.paths_for(info.media_id).proxy
+            proxy.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(source), "-vf", "scale=-2:360",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", str(proxy)],
+                check=True, capture_output=True,
+            )
+            project.proxies.proxy_ready.emit(info.media_id, str(proxy))
+
+            assert playing_from() == proxy, "the playlist names the proxy now"
+            assert engine._stale, "and the sound follows at the next seek or play"
+
+            # And the viewer really is being fed the small file.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                qt_app.processEvents()
+                if surface.has_image and surface._image.height() == 360:
+                    break
+                time.sleep(0.01)
+            assert surface._image.height() == 360
+        finally:
+            engine.stop()
+            project.undo.mark_clean()
+            project.shutdown()
+
+    def test_a_proxy_for_media_not_on_the_timeline_changes_nothing(
+        self, qt_app, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        from vedit.core.project import Project
+        from vedit.player.engine import PlaybackEngine
+
+        project = Project()
+        engine = PlaybackEngine(project)
+        try:
+            engine.seek(0)
+            before = engine._video_playlist
+            project.proxies.proxy_ready.emit("not-on-the-timeline", "/nowhere.mp4")
+            assert engine._video_playlist is before and not engine._stale
+        finally:
+            engine.stop()
+            project.shutdown()

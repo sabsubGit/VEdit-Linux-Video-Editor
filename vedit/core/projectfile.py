@@ -24,8 +24,9 @@ from pathlib import Path
 from vedit.core.timebase import TimeBase
 from vedit.media.probe import MediaInfo, UnsupportedMedia, probe
 from vedit.timeline.framing import Framing, Region
+from vedit.timeline.placement import Placement
 from vedit.timeline.titles import DEFAULT_SIZE, Title
-from vedit.timeline.model import Clip, Timeline, TimelineError, Track  # noqa: F401
+from vedit.timeline.model import Clip, Timeline, TimelineError, Track, new_id  # noqa: F401
 
 # Version 2 added mixing: per-clip gain and fades, per-track gain and solo, and
 # a master gain. Every one of them defaults to "as it was", so a version 1 file
@@ -50,7 +51,16 @@ from vedit.timeline.model import Clip, Timeline, TimelineError, Track  # noqa: F
 # every version 4 clip means, so those load unchanged; the bump is what stops a
 # build without the feature opening a project, playing it un-punched, and saving
 # the region away.
-FORMAT_VERSION = 5
+# Version 6 added fades on picture and a shape for every fade. A video clip's
+# `fade_in` used to be written and ignored; now it darkens the shot, and an
+# absent shape means a straight line, so every older file loads and plays as it
+# did. The bump is what stops a build that knows neither from opening a project,
+# showing the shots unfaded, and saving the shapes away.
+# Version 7 made still images overlays: drawn over the lanes beneath them, with
+# a size and a position, and with a PNG's transparency honoured. A build without
+# this would show the image full-frame and opaque, hiding everything under it,
+# and save the placement away.
+FORMAT_VERSION = 7
 SUFFIX = ".vedit"
 
 
@@ -100,6 +110,9 @@ def _clip_to_dict(clip: Clip) -> dict:
         "gain_db": clip.gain_db,
         "fade_in": clip.fade_in,
         "fade_out": clip.fade_out,
+        # Absent for a straight fade, which is every fade an older file has.
+        **({"fade_in_shape": clip.fade_in_shape} if clip.fade_in_shape else {}),
+        **({"fade_out_shape": clip.fade_out_shape} if clip.fade_out_shape else {}),
         # Nested rather than three flat keys: framing is one value everywhere
         # else in the app, and splitting it here would make this the one place
         # it could be half-written.
@@ -137,6 +150,16 @@ def _clip_to_dict(clip: Clip) -> dict:
                 }
             }
             if clip.zoom is not None
+            else {}
+        ),
+        # Absent for everything that is not a still image, so a video clip's
+        # entry looks the way it always did.
+        **(
+            {
+                "still": True,
+                "place": {"scale": clip.place.scale, "x": clip.place.x, "y": clip.place.y},
+            }
+            if clip.still
             else {}
         ),
         "rotation": clip.rotation,
@@ -192,6 +215,18 @@ def _framing_from(raw) -> Framing:
         return Framing()
     return Framing(
         zoom=float(raw.get("zoom", 1.0)),
+        x=float(raw.get("x", 0.0)),
+        y=float(raw.get("y", 0.0)),
+    )
+
+
+def _placement_from(raw) -> Placement:
+    """Read a stored image placement; centred and fitted for a file without one.
+    `Placement` rejects a nonsensical value the way `Framing` does."""
+    if not isinstance(raw, dict):
+        return Placement()
+    return Placement(
+        scale=float(raw.get("scale", 1.0)),
         x=float(raw.get("x", 0.0)),
         y=float(raw.get("y", 0.0)),
     )
@@ -346,6 +381,7 @@ def load_project(path: Path) -> LoadResult:
     # Re-probe rather than trusting stored metadata: the file on disk is the
     # authority, and it may have been replaced since the project was saved.
     media: list[MediaInfo] = []
+    stills: set[str] = set()
     missing: list[str] = []
     offline: list[OfflineMedia] = []
     remap: dict[str, str] = {}
@@ -380,9 +416,19 @@ def load_project(path: Path) -> LoadResult:
                 remap[stored_id] = stored_id
             continue
         media.append(info)
+        if info.still:
+            stills.add(info.media_id)
         # media_id is derived from size and mtime, so a re-encoded file gets a
         # new id; map the old one across so clips still resolve.
         remap[stored_id] = info.media_id
+
+    # Link ids are re-issued on the way in. They are handed out by a counter
+    # that starts again at one in every run, while a file keeps the ids it was
+    # saved with — so a "new" id made later in the session could equal one
+    # already in the project. A cut would then give its right-hand half an id
+    # some other clip was using, joining them, and deleting the piece that was
+    # cut off took the other clip (often the rest of the same shot) with it.
+    links: dict[str, str] = {}
 
     for raw_track in payload.get("tracks", []):
         kind = raw_track.get("kind")
@@ -413,7 +459,11 @@ def load_project(path: Path) -> LoadResult:
                         src_length=int(raw_clip["src_length"]),
                         kind=raw_clip.get("kind", kind),
                         speed=float(raw_clip.get("speed", 1.0)),
-                        link_id=raw_clip.get("link_id"),
+                        link_id=(
+                            links.setdefault(str(raw_clip["link_id"]), new_id("l"))
+                            if raw_clip.get("link_id")
+                            else None
+                        ),
                         name=raw_clip.get("name", ""),
                         enabled=bool(raw_clip.get("enabled", True)),
                         reversed=bool(raw_clip.get("reversed", False)),
@@ -421,6 +471,8 @@ def load_project(path: Path) -> LoadResult:
                         gain_db=float(raw_clip.get("gain_db", 0.0)),
                         fade_in=int(raw_clip.get("fade_in", 0)),
                         fade_out=int(raw_clip.get("fade_out", 0)),
+                        fade_in_shape=int(raw_clip.get("fade_in_shape", 0)),
+                        fade_out_shape=int(raw_clip.get("fade_out_shape", 0)),
                         framing=_framing_from(raw_clip.get("framing")),
                         zoom=_region_from(raw_clip.get("zoom")),
                         framing_end=(
@@ -428,6 +480,11 @@ def load_project(path: Path) -> LoadResult:
                             if isinstance(raw_clip.get("framing_end"), dict)
                             else None
                         ),
+                        # A still saved before images were overlays has no
+                        # flag; its media says what it is.
+                        still=bool(raw_clip.get("still", False))
+                        or remap.get(media_id, "") in stills,
+                        place=_placement_from(raw_clip.get("place")),
                         rotation=int(raw_clip.get("rotation", 0)),
                         flipped=bool(raw_clip.get("flipped", False)),
                         dissolve_in=int(raw_clip.get("dissolve_in", 0)),
